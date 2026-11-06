@@ -20,7 +20,7 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Unpack, cast
+from typing import TYPE_CHECKING, Any, Literal, Unpack, cast, overload
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -869,6 +869,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         return action_emb, pad_masks, att_masks, adarms_cond
 
+    @overload
     def forward(
         self,
         images,
@@ -881,8 +882,62 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         prefix_mask: Tensor | None = None,
         states=None,
         state_masks=None,
-    ) -> Tensor:
-        """Do a full training forward pass and compute the loss."""
+        return_velocity: Literal[False] = False,
+    ) -> Tensor: ...
+
+    @overload
+    def forward(
+        self,
+        images,
+        img_masks,
+        tokens,
+        masks,
+        actions,
+        noise,
+        time,
+        prefix_mask: Tensor | None = None,
+        states=None,
+        state_masks=None,
+        *,
+        return_velocity: Literal[True],
+    ) -> tuple[Tensor, Tensor]: ...
+
+    @overload
+    def forward(
+        self,
+        images,
+        img_masks,
+        tokens,
+        masks,
+        actions,
+        noise,
+        time,
+        prefix_mask: Tensor | None = None,
+        states=None,
+        state_masks=None,
+        return_velocity: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor]: ...
+
+    def forward(
+        self,
+        images,
+        img_masks,
+        tokens,
+        masks,
+        actions,
+        noise,
+        time,
+        prefix_mask: Tensor | None = None,
+        states=None,
+        state_masks=None,
+        return_velocity: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        """Compute training losses, optionally also exposing the native flow velocity.
+
+        The default return is unchanged. Offline policy anchoring uses the
+        optional velocity from this same forward so its reference shares exactly
+        the sampled noisy action and flow time with the student.
+        """
         x_t, u_t, model_time = make_flow_matching_inputs(
             actions, noise, time, convention=FlowConvention.NOISE_AT_ONE, prefix_mask=prefix_mask
         )
@@ -930,7 +985,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
-        return F.mse_loss(u_t, v_t, reduction="none")
+        losses = F.mse_loss(u_t, v_t, reduction="none")
+        return (losses, v_t) if return_velocity else losses
 
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
