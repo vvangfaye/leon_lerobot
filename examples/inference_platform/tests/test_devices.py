@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from inference_platform.app import create_platform_app
-from inference_platform.devices import DeviceManager
+from inference_platform.devices import DeviceManager, DeviceWorker
 from inference_platform.hardware import ArmReader, FreshFeedback
 
 
@@ -108,6 +108,30 @@ class DeviceTests(unittest.TestCase):
         self.scan()
         self.assertEqual(len(self.manager.status()["devices"]), 4)
         self.assertEqual(self.readers, {})
+
+    def test_control_command_wakes_idle_device_owner(self) -> None:
+        info = {"id": "can1", "kind": "arm"}
+        reader = FakeReader(info, "nero")
+        reader.control = lambda operation, value, check: threading.get_ident()
+        worker = DeviceWorker(info, "nero", lambda *_: reader, lambda _: True)
+        waiting = threading.Event()
+        original_wait = worker.command_ready.wait
+
+        def long_idle_wait(timeout: float) -> bool:
+            waiting.set()
+            return original_wait(1.0)
+
+        with patch.object(worker.command_ready, "wait", side_effect=long_idle_wait):
+            worker.thread.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+                owner = worker.command("read", None, lambda: None).result(timeout=.5)
+                self.assertEqual(owner, worker.thread.ident)
+            finally:
+                worker.stop.set()
+                worker.command_ready.set()
+                worker.thread.join(2)
+        self.assertFalse(worker.thread.is_alive())
 
     def test_role_conflicts_stale_revision_and_incomplete_mapping_rejected(self) -> None:
         self.scan()
@@ -345,6 +369,41 @@ class DeviceTests(unittest.TestCase):
 
 
 class ArmFeedbackTests(unittest.TestCase):
+    def test_live_positions_do_not_hide_controller_fault_or_disabled_joints(self) -> None:
+        reader = ArmReader.__new__(ArmReader)
+        reader.count = 7
+        reader.fresh = FreshFeedback()
+        controller = SimpleNamespace(ctrl_mode=1, arm_status=10, err_code=0)
+        enabled = True
+        calls = []
+
+        def feedback(msg):
+            calls.append("read")
+            return SimpleNamespace(timestamp=time.monotonic(), msg=msg)
+
+        reader.arm = SimpleNamespace(
+            get_joint_angles=lambda: feedback([0.] * 7),
+            get_leader_joint_angles=lambda: None,
+            get_arm_status=lambda: feedback(controller),
+            get_driver_states=lambda index: feedback(SimpleNamespace(foc_status=SimpleNamespace(
+                driver_enable_status=enabled, driver_error_status=False))),
+        )
+        reader.gripper = SimpleNamespace(get_gripper_status=lambda: feedback(SimpleNamespace(
+            value=0.02, foc_status=SimpleNamespace(driver_error_status=False))))
+        reader.sample()
+        sample, _ = reader.sample()
+        self.assertTrue(sample["ready"])  # Communication remains usable for diagnostics.
+        self.assertEqual(sample["controller"]["state"], "fault")
+        self.assertIn("控制器异常", sample["message"])
+        controller.arm_status = 0
+        enabled = False
+        sample, _ = reader.sample()
+        self.assertEqual(sample["controller"]["state"], "not_ready")
+        self.assertIn("未全部使能", sample["message"])
+        enabled = True
+        sample, _ = reader.sample()
+        self.assertEqual(sample["controller"]["state"], "normal")
+
     def test_freshness_rejects_static_reset_and_nonfinite_timestamps(self) -> None:
         feedback = FreshFeedback()
         sample = SimpleNamespace(timestamp=1, msg=[0])

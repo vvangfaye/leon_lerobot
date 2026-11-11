@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .discovery import camera_attachment, can_inventory, rgb_inventory
 from .jog import ArmJog
 
@@ -83,12 +85,22 @@ class ArmReader:
         self.limits = [config.get("joint_limits", {}).get(f"joint{i}") for i in range(1, self.count + 1)]
         self.arm = sdk.AgxArmFactory.create_arm(config)
         self.gripper = None
+        self.teaching = False
+        self.leader_reader = None
+        self.leader_latest = None
 
     def connect(self) -> None:
         self.gripper = self.arm.init_effector(self.arm.OPTIONS.EFFECTOR.AGX_GRIPPER)
         self.arm.connect()
 
     def sample(self) -> tuple[dict, bytes | None]:
+        if getattr(self, "teaching", False):
+            latest = self._leader_sample()
+            return {"ready": True, "joint_radians": latest["point"][:7],
+                    "joint_degrees": [round(math.degrees(q), 1) for q in latest["point"][:7]],
+                    "gripper_m": latest["point"][-1], "leader_timestamp": latest["stamp"],
+                    "source": "示教关节",
+                    "message": "右主臂示教反馈正常；仅在人工接管时控制从臂"}, None
         now = time.monotonic()
         result: dict = {"ready": False, "joint_degrees": None, "gripper_m": None, "source": None}
         errors = []
@@ -115,13 +127,131 @@ class ArmReader:
             errors.append(str(exc))
         result["ready"] = result["source"] == "普通关节" and not errors
         result["message"] = "普通关节与夹爪反馈正常" if result["ready"] else "；".join(errors)
+        health = self._controller_status(now)
+        result["controller"] = health
+        result["message"] += "；" + health["message"]
         return result, None
+
+    def _controller_status(self, now: float) -> dict:
+        """Expose controller health separately from position-stream freshness."""
+        health: dict = {"state": "unknown", "message": "控制器状态未完整确认"}
+        feedback = {}
+        pending = []
+        readers = [("controller", self.arm.get_arm_status, ())] if hasattr(self.arm, "get_arm_status") else []
+        if hasattr(self.arm, "get_driver_states"):
+            readers.extend((f"driver{index}", self.arm.get_driver_states, (index,))
+                           for index in range(1, self.count + 1))
+        for name, method, args in readers:
+            try:
+                feedback[name] = self.fresh.read(name, method(*args), now)
+            except (ValueError, TypeError, AttributeError) as exc:
+                pending.append(str(exc))
+        if pending or len(feedback) != self.count + 1:
+            health["detail"] = "；".join(pending) or "控制器或驱动反馈缺失"
+            return health
+        try:
+            controller = feedback["controller"]
+            enabled = []
+            driver_faults = []
+            for index in range(1, self.count + 1):
+                driver = feedback[f"driver{index}"]
+                enabled.append(driver.foc_status.driver_enable_status)
+                if driver.foc_status.driver_error_status:
+                    driver_faults.append(index)
+            health.update(
+                code=int(controller.arm_status), error_code=int(controller.err_code),
+                mode=int(controller.ctrl_mode), joint_enabled=enabled, driver_faults=driver_faults,
+            )
+            if driver_faults or controller.err_code or controller.arm_status not in (0, 6):
+                health.update(state="fault", message=(
+                    f"控制器异常：状态 {controller.arm_status} / 错误 {controller.err_code}"
+                    + (f"；驱动故障关节 {driver_faults}" if driver_faults else "")
+                ))
+            elif not all(value is True for value in enabled) or controller.arm_status != 0:
+                health.update(state="not_ready", message="控制器未就绪／关节未全部使能")
+            else:
+                health.update(state="normal", message="控制器正常；关节已使能")
+        except (ValueError, TypeError, AttributeError) as exc:
+            health["detail"] = str(exc)
+        return health
 
     def close(self) -> None:
         self.arm.disconnect()
 
     def control(self, operation: str, value: Any, check: Any) -> Any:
         from .motion import ArmMotion
+        if operation == "leader_prepare":
+            if self.robot != "nero" or self.info["id"] != "can3":
+                raise ValueError("人工接管仅支持右主臂 can3")
+            devices = camera_module("devices")
+            runtime = camera_module("runtime").Runtime()
+            runtime.channels["can3"].update(arm=self.arm, gripper=self.gripper, label="主右")
+            check()
+            self._request_state_feedback()
+            devices._exit_teaching_before_enable(runtime, "can3")
+            self._request_state_feedback()
+            deadline = time.monotonic() + 3
+            while not self.arm.enable(timeout=0.05):
+                check()
+                if time.monotonic() >= deadline:
+                    raise ValueError("右主臂使能超时")
+            check()
+            devices._prepare_leader_gripper(runtime, "can3")
+            check()
+            self.arm.set_leader_mode()
+            self.teaching = True
+            self.leader_reader = camera_module("joint_limits").AngleReader(self.arm)
+            self.leader_latest = None
+            self.fresh.seen.clear()
+            return self._wait_leader(check)
+        if operation == "leader_read":
+            return self._wait_leader(check)
+        if operation == "leader_hold":
+            if not self.teaching:
+                return self.motion.hold(preserve_gripper=True) if self.motion is not None else None
+            point = self._wait_leader(check)["point"]
+            self.motion = ArmMotion(self, home=True)
+            self.motion._read_limits(check)
+            self.motion.leader_boundary_target(point[:7])  # Reject invalid anchors before switching mode.
+            check()
+            self.arm.set_speed_percent(10)
+            check()
+            self.arm.set_follower_mode()
+            self.teaching = False
+            self.motion.following = True
+            self.motion.touched = True
+            self._request_state_feedback()
+            # A valid teaching pose can be slightly outside SDK command limits.
+            # Bring only those joints inward with planned low-speed motion before
+            # applying the normal strict feedback checks again.
+            self.motion.recover_leader_boundary(check, anchor=point[:7])
+            self.motion.home_mode = False
+            self.motion.touched = True
+            return self.motion.hold()
+        if operation == "mirror_prepare":
+            if self.robot != "nero" or self.info["id"] != "can3":
+                raise ValueError("主动同步仅支持右主臂 can3")
+            if self.teaching:
+                raise ValueError("请先结束主臂示教再开启主动同步")
+            self._request_state_feedback()
+            self.motion = ArmMotion(self, home=True)
+            self.motion.recover_leader_boundary(check)
+            self.motion.limits.clear()
+            self.motion.latch_start = True
+            prepared = self.motion.prepare(check)
+            check()
+            # Joint targets are rate/lead limited by MirrorTracker before reaching this owner.
+            self.arm.set_speed_percent(100)
+            return prepared
+        if operation == "park_disable":
+            confirm = camera_module("devices")._disable_and_confirm
+            if self.gripper is not None:
+                confirm(self.gripper.disable_gripper, lambda: [self.gripper.get_gripper_status()])
+            confirm(self.arm.disable, lambda: [self.arm.get_driver_states(i) for i in range(1, self.count + 1)])
+            if self.gripper is not None:
+                confirm(None, lambda: [self.gripper.get_gripper_status()])
+            self.motion = None
+            return {"disabled": True}
         if operation == "disable":
             self.motion = None
             deadline = time.monotonic() + 3
@@ -133,6 +263,10 @@ class ArmReader:
                 self.gripper.disable_gripper()
             return {"disabled": True}
         if operation == "prepare":
+            if value and self.robot == "nero":
+                if self.teaching:
+                    self.control("leader_hold", None, check)
+                self._request_state_feedback()
             self.motion = ArmMotion(self, home=bool(value))
             return self.motion.prepare(check)
         if self.motion is None:
@@ -143,14 +277,66 @@ class ArmReader:
             return self.motion.read()
         if operation == "send":
             return self.motion.send(value, check)
+        if operation == "manual_send":
+            self.motion.read()
+            return self.motion.send(value, check)
+        if operation == "mirror_send":
+            point = np.asarray(value, dtype=float)
+            if point.shape != (8,) or not np.isfinite(point).all() or not 0 <= point[-1] <= .1:
+                raise ValueError("主臂同步目标无效")
+            if any(not lo <= q <= hi for q, (lo, hi) in zip(point[:7], self.motion.limits, strict=True)):
+                raise ValueError("主臂同步目标超出限位")
+            self.motion.read()
+            return self.motion.send(point.tolist(), check)
+        if operation == "pause":
+            return self.motion.hold(preserve_gripper=True)
         if operation == "home":
             return self.motion.home(value, check)
+        if operation == "gripper":
+            return self.motion.move_gripper(value, check)
         if operation == "hold":
             try:
                 return self.motion.hold()
             finally:
                 self.motion = None
         raise ValueError("未知机械臂控制操作")
+
+    def _request_state_feedback(self) -> None:
+        """Reuse the native collector's MOVE=INVALID, CAN-push restore; no position target."""
+        mode = self.arm._msg_mode
+        previous = mode.enable_can_push, mode.move_mode
+        try:
+            mode.enable_can_push = mode.Enums.CanActiveMsgReporting.ENABLE
+            mode.move_mode = 255
+            self.arm._set_mode()
+        finally:
+            mode.enable_can_push, mode.move_mode = previous
+
+    def _leader_sample(self) -> dict:
+        now = time.monotonic()
+        sample = self.leader_reader.read(now)
+        if sample is not None and sample[1] == "拖动反馈":
+            grip = self.fresh.read("leader_gripper", self.gripper.get_gripper_ctrl_states(), now)
+            point = [*sample[0], float(grip.value)]
+            if not all(math.isfinite(v) for v in point) or not -.002 <= point[-1] <= .102:
+                raise ValueError("右主臂示教反馈无效")
+            self.leader_latest = {"point": point, "stamp": now}
+        if self.leader_latest is None or now - self.leader_latest["stamp"] > .5:
+            raise ValueError("右主臂示教反馈过期")
+        return self.leader_latest
+
+    def _wait_leader(self, check: Any) -> dict:
+        if not self.teaching:
+            raise ValueError("右主臂尚未进入示教模式")
+        deadline = time.monotonic() + .6
+        while True:
+            check()
+            try:
+                return self._leader_sample()
+            except ValueError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.005)
 
     def measure_limits(self, stop: threading.Event, progress: Any) -> dict:
         jl = camera_module("joint_limits")

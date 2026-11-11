@@ -11,7 +11,8 @@
     version: 2, robot: "nero", arms: "dual", space: "eef", model: "pi05",
     checkpointSource: "outputs",
     checkpoint: "", customPath: "", task: "", record: false, datasetName: "", outputDir: "", duration: 60,
-    rtcEnabled: true, rtcHorizon: 10,
+    rtcEnabled: true, rtcHorizon: 10, asyncEnabled: false, rlEnabled: false, interventionEnabled: false, masterSyncEnabled: false,
+    predictionSteps: 0, executionSteps: 0,
   };
   let config = {...defaults};
   let checkpoints = [];
@@ -41,12 +42,15 @@
     storageError = "浏览器配置不可用，本次可继续选择。";
   }
   for (const [key, values] of Object.entries({
-    robot: ["nero", "piper"], arms: ["single", "dual"], space: ["joint", "eef"], model: ["pi05", "fastwam"],
+    robot: ["nero", "piper"], arms: ["single", "dual"], space: ["joint", "eef"], model: ["pi05", "fastwam", "xiaomi", "g05", "cosmos"],
     checkpointSource: ["outputs", "manual"],
   })) {
     if (!values.includes(config[key])) config[key] = defaults[key];
   }
-  if (config.model === "fastwam") config.rtcEnabled = false;
+  if (config.model !== "pi05") { config.rtcEnabled = false; config.rlEnabled = false; config.interventionEnabled = false; }
+  if (config.rlEnabled) { config.record = true; config.rtcEnabled = false; }
+  if (config.interventionEnabled) { config.rlEnabled = true; config.record = true; config.rtcEnabled = false; }
+  if (config.model !== "xiaomi" || config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled) config.asyncEnabled = false;
   const names = {nero: "NERO", piper: "Piper", single: "单臂", dual: "双臂", joint: "关节空间", eef: "EEF"};
   const option = (text, value) => new Option(text, value);
 
@@ -72,9 +76,26 @@
   window.platformSettings = () => ({...config, path: config.checkpointSource === "manual" ? config.customPath : config.checkpoint});
 
   function render() {
-    $("rtc-enabled").disabled = config.model !== "pi05";
-    $("rtc-note").textContent = config.model === "fastwam"
-      ? "FastWAM 当前使用逐段闭环预测；RTC 暂不支持。"
+    $("rtc-enabled").disabled = config.model !== "pi05" || config.rlEnabled;
+    $("async-enabled").disabled = config.model !== "xiaomi" || config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled;
+    $("async-note").textContent = config.model !== "xiaomi"
+      ? "异步预取当前支持 Xiaomi-Robotics-1。"
+      : config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled
+      ? "请先关闭运行数据保存、RTC、RL 采集、人工接管和主臂同步，再开启异步预取。"
+      : "执行当前轨迹时提前预测，已排队动作用于衔接；保留限速与停止保护。异步模式暂不保存运行数据。";
+    $("rl-enabled").disabled = config.model !== "pi05";
+    $("record").disabled = config.rlEnabled || config.asyncEnabled;
+    $("intervention-enabled").disabled = config.model !== "pi05" || config.robot !== "nero" || config.arms !== "single" || config.space !== "joint";
+    $("master-sync-enabled").disabled = !config.interventionEnabled;
+    $("prediction-steps").disabled = $("execution-steps").disabled = config.model === "fastwam" || config.rtcEnabled;
+    document.querySelector('label[for="execution-steps"]').textContent = config.asyncEnabled ? "预测刷新间隔（步）" : "每段执行步数";
+    $("action-chunk-note").textContent = config.asyncEnabled
+      ? "0 使用模型默认值。预测步数决定完整缓存长度；按刷新间隔开始下一次预测，等待时继续执行旧轨迹。修改后需重新加载。"
+      : config.model === "fastwam" || config.rtcEnabled
+      ? "此设置用于 π0.5 逐段推理；当前模式使用模型默认长度和原有调度。"
+      : "0 使用模型默认值。执行前若干步后重新读取图像并预测；修改后需重新加载。原生模型保持完整预测，再选取前段。";
+    $("rtc-note").textContent = config.model !== "pi05"
+      ? config.model === "xiaomi" ? "Xiaomi 可使用上方的异步预取；此 RTC 开关仅用于 π0.5。" : "当前模型使用逐段闭环预测；RTC 暂不支持。"
       : "边执行边预测，以未执行动作衔接下一段，减少段间停顿。关闭后使用原逐段模式。";
     const summary = `${names[config.robot]} · ${names[config.arms]} · ${names[config.space]}`;
     $("scope-summary").textContent = summary;
@@ -105,7 +126,11 @@
     $("refresh-checkpoints").disabled = scanning || selectionBusy;
     $("checkpoint").disabled = scanning || selectionBusy || !checkpoints.some((entry) => entry.model === config.model);
     $("record-fields").hidden = !config.record;
-    $("record-description").textContent = config.record
+    $("record-description").textContent = config.asyncEnabled
+      ? "异步模式暂不保存运行数据。需要保存时请关闭异步并重新加载模型。"
+      : config.rlEnabled
+      ? "RL 经验采集会保存本集；停止后需单独标记成功或失败，未标注数据不会用于训练。"
+      : config.record
       ? "执行时保存视频、观测与动作；停止后自动完成保存。"
       : "关闭时不保存视频、观测和动作数据。";
     $("dataset-name").placeholder = `${config.robot}/inference_pick01`;
@@ -148,8 +173,14 @@
   function syncInputs() {
     for (const id of ["robot", "arms", "model", "task"]) $(id).value = config[id];
     $("duration").value = config.duration;
+    $("prediction-steps").value = config.predictionSteps;
+    $("execution-steps").value = config.executionSteps;
     $("record").checked = config.record;
     $("rtc-enabled").checked = config.rtcEnabled;
+    $("async-enabled").checked = config.asyncEnabled;
+    $("rl-enabled").checked = config.rlEnabled;
+    $("intervention-enabled").checked = config.interventionEnabled;
+    $("master-sync-enabled").checked = config.masterSyncEnabled;
     $("dataset-name").value = config.datasetName;
     $("output-dir").value = config.outputDir;
     populateCheckpoints();
@@ -158,15 +189,34 @@
 
   function change(key, value) {
     config[key] = value;
+    if (key === "interventionEnabled" && value) {
+      config.rlEnabled = true; config.record = true; config.rtcEnabled = false;
+      $("rl-enabled").checked = true; $("record").checked = true; $("rtc-enabled").checked = false;
+    }
+    if (key === "rlEnabled" && !value) {
+      config.interventionEnabled = false; $("intervention-enabled").checked = false;
+    }
+    if (key === "rlEnabled" && value) {
+      config.record = true;
+      config.rtcEnabled = false;
+      $("record").checked = true;
+      $("rtc-enabled").checked = false;
+    }
     if (key === "model") {
-      if (value === "fastwam") config.rtcEnabled = false;
+      if (value !== "pi05") { config.rtcEnabled = false; config.rlEnabled = false; config.interventionEnabled = false; }
+      config.predictionSteps = 0; config.executionSteps = 0;
+      $("prediction-steps").value = 0; $("execution-steps").value = 0;
+      $("intervention-enabled").checked = config.interventionEnabled;
       $("rtc-enabled").checked = config.rtcEnabled;
+      $("rl-enabled").checked = config.rlEnabled;
       config.checkpoint = "";
       config.customPath = "";
       manualCheckpoint = null;
       selectionMessage = "";
       populateCheckpoints();
     }
+    if (config.model !== "xiaomi" || config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled) config.asyncEnabled = false;
+    $("async-enabled").checked = config.asyncEnabled;
     dirty = true;
     storageError = "";
     render();
@@ -186,8 +236,15 @@
     const value = parseInt($("duration").value, 10);
     change("duration", Number.isFinite(value) ? value : 60);
   });
+  for (const [id, key] of Object.entries({"prediction-steps": "predictionSteps", "execution-steps": "executionSteps"})) {
+    $(id).addEventListener("input", () => change(key, $(id).value === "" ? 0 : Number($(id).value)));
+  }
   $("record").addEventListener("change", () => change("record", $("record").checked));
   $("rtc-enabled").addEventListener("change", () => change("rtcEnabled", $("rtc-enabled").checked));
+  $("async-enabled").addEventListener("change", () => change("asyncEnabled", $("async-enabled").checked));
+  $("rl-enabled").addEventListener("change", () => change("rlEnabled", $("rl-enabled").checked));
+  $("intervention-enabled").addEventListener("change", () => change("interventionEnabled", $("intervention-enabled").checked));
+  $("master-sync-enabled").addEventListener("change", () => change("masterSyncEnabled", $("master-sync-enabled").checked));
   for (const button of document.querySelectorAll("[data-space]")) {
     button.addEventListener("click", () => change("space", button.dataset.space));
   }

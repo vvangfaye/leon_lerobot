@@ -14,6 +14,7 @@ from flask import Flask, Response, jsonify, render_template, request
 from .checkpoint_picker import DirectoryPicker
 from .contracts import checkpoint_action_names
 from .devices import DeviceManager
+from .native_models import NATIVE_MODELS, validate_native
 from .runtime import InferenceRuntime
 
 OUTPUTS_DIR = Path(__file__).resolve().parents[3] / "outputs"
@@ -53,8 +54,8 @@ def inspect_checkpoint(directory: Path) -> dict:
     try:
         if (directory / "config.json").is_file():
             cfg = read_metadata(directory / "config.json")
-            if cfg.get("type") not in ("pi05", "fastwam"):
-                raise ValueError("当前支持 π0.5 与 FastWAM")
+            if cfg.get("type") not in ("pi05", "fastwam", *NATIVE_MODELS):
+                raise ValueError("当前支持 π0.5、FastWAM、Xiaomi、G0.5 和 Cosmos Policy")
             result["model"] = cfg["type"]
             shape = cfg.get("output_features", {}).get("action", {}).get("shape", [])
             if len(shape) == 1 and type(shape[0]) is int and shape[0] > 0:
@@ -71,6 +72,13 @@ def inspect_checkpoint(directory: Path) -> dict:
                         result["joint_count"] = len(indices)
             result["cameras"] = [key for key in cfg.get("input_features", {}) if key.startswith("observation.images.")]
             result["weights_present"] = (directory / "model.safetensors").is_file()
+            if cfg["type"] in NATIVE_MODELS:
+                spec = validate_native(directory, cfg)
+                result.update(
+                    robot="nero", arms="single", space="joint", weights_present=True,
+                    tasks=spec["tasks"], native_space=spec["native_space"],
+                    name=f"{cfg['type']} / {directory.name}",
+                )
             if directory.name == "pretrained_model":
                 # Include the run and checkpoint step, not five identical names.
                 if directory.parent.parent.name == "checkpoints":
@@ -122,12 +130,13 @@ def create_platform_app(
     *, candidates: list[Path] | None = None, devices: DeviceManager | None = None,
     directory_picker: Callable[[Path], Path | None] | None = None,
     runtime: InferenceRuntime | None = None,
+    task_start: dict | None = None,
 ) -> Flask:
     app = Flask(__name__)
     app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_CONTENT_LENGTH=64 * 1024)
     manager = devices if devices is not None else DeviceManager()
     app.extensions["devices"] = manager
-    engine = runtime if runtime is not None else InferenceRuntime(manager)
+    engine = runtime if runtime is not None else InferenceRuntime(manager, task_start=task_start)
     app.extensions["inference"] = engine
     picker = directory_picker if directory_picker is not None else DirectoryPicker()
 
@@ -257,8 +266,19 @@ def create_platform_app(
                 engine.load(data.get("settings", {}), data.get("revision"))
             elif action == "unload":
                 engine.unload(data.get("revision"))
-            elif action in ("single", "continuous", "home"):
-                engine.start(action, data.get("settings", {}), data.get("revision"))
+            elif action == "label":
+                engine.label_experience(data.get("outcome"), data.get("episode_id"), data.get("revision"))
+            elif action == "intervention":
+                engine.request_intervention(data.get("target"), data.get("job"), data.get("revision"))
+            elif action in ("single", "continuous", "home", "park"):
+                if action in ("home", "park") and data.get("return_ui_version") != (3 if action == "park" else 2):
+                    raise ValueError("回位功能已更新，请刷新页面后选择“回到任务起点”或“收起并失能”")
+                settings = data.get("settings", {})
+                if action == "park":
+                    if not isinstance(data.get("park_arms"), dict) or not data["park_arms"]:
+                        raise ValueError("请刷新页面后确认本次收起的主从臂范围")
+                    settings = {**settings, "_park_arms": data["park_arms"]}
+                engine.start(action, settings, data.get("revision"))
             else:
                 return jsonify(error="未知推理操作"), 404
             return jsonify(engine.status())

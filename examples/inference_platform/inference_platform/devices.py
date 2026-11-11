@@ -50,6 +50,7 @@ class DeviceWorker:
         self.rgb = None
         self.captured = 0.0
         self.commands = queue.Queue()
+        self.command_ready = threading.Event()
         self.updated = 0.0
         self.closed = False
         self.faults = 0
@@ -67,6 +68,7 @@ class DeviceWorker:
             reader.connect()
             self.reader = reader
             while True:
+                self.command_ready.clear()
                 with self.lock:
                     job, self.pending_jog = self.pending_jog, None
                     measure = self.pending_measure
@@ -116,7 +118,9 @@ class DeviceWorker:
                         if self.phase == "ready":
                             self.faults += 1
                         self.phase, self.message, self.sample, self.jpeg = "error", str(exc), {}, None
-                self.stop.wait(0.005 if self.info["kind"] == "arm" else 0.025)
+                # Keep feedback polling bounded, but wake immediately for a control RPC.
+                # Clear before checking the queue so a command cannot lose its wakeup.
+                self.command_ready.wait(0.005 if self.info["kind"] == "arm" else 0.025)
         except Exception as exc:
             with self.lock:
                 self.phase, self.message = "error", str(exc)
@@ -196,6 +200,7 @@ class DeviceWorker:
             self.pending_measure = True
             self.measure_stop = threading.Event()
             self.measure_report = None
+            self.command_ready.set()
 
     def stop_measure(self) -> None:
         self.measure_stop.set()
@@ -206,15 +211,20 @@ class DeviceWorker:
             future.set_exception(ValueError("设备已断开"))
         else:
             self.commands.put((future, operation, value, check))
+            self.command_ready.set()
         return future
 
     def capture(self) -> tuple:
+        return self.capture_with_provenance()[:3]
+
+    def capture_with_provenance(self) -> tuple:
+        """Read cached observations and their clocks under the same owner lock."""
         with self.lock:
             if self.stop.is_set() or self.phase not in ("ready", "controlling") or time.monotonic() - self.updated >= .5:
                 raise ValueError(f"{self.info['id']} 无新反馈")
             if self.info["kind"] == "camera" and (self.rgb is None or time.monotonic() - self.captured >= .5):
                 raise ValueError(f"{self.info['id']} 图像过期")
-            return copy.deepcopy(self.sample), self.rgb, self.captured
+            return copy.deepcopy(self.sample), self.rgb, self.captured, self.updated
 
     def queue_jog(self, job: JogJob) -> None:
         with self.lock:
@@ -222,6 +232,7 @@ class DeviceWorker:
                     or time.monotonic() - self.updated >= 0.5 or self.pending_jog is not None:
                 raise ValueError("机械臂尚无有效普通关节反馈，请先连接")
             self.pending_jog = job
+            self.command_ready.set()
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -502,7 +513,7 @@ class DeviceManager:
         try:
             future.result(timeout=6)
         except FutureTimeout:
-            raise ValueError("失能超时，请检查设备")
+            raise ValueError("失能超时，请检查设备") from None
         with self.lock:
             self.confirmed = False
             self.revision = uuid4().hex

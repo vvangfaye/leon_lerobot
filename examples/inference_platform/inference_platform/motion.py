@@ -14,7 +14,7 @@ from .jog import ArmJog
 class ArmMotion(ArmJog):
     """Reuse jog's fresh controller/driver checks, enabling and limit queries."""
 
-    def __init__(self, reader: object, home: bool = False) -> None:
+    def __init__(self, reader: object, home: bool = False, latch_start: bool = False) -> None:
         from .hardware import FreshFeedback
 
         super().__init__(
@@ -22,7 +22,9 @@ class ArmMotion(ArmJog):
             label=getattr(reader, "info", {}).get("label"),
         )
         self.gripper = reader.gripper
+        self.reader = reader
         self.home_mode = home
+        self.latch_start = latch_start
         self.last_target = None
 
     def _identify_rest_pose(self, pose: list) -> None:
@@ -30,6 +32,10 @@ class ArmMotion(ArmJog):
         pass
 
     def _bounded(self, pose: list) -> list:
+        if self.latch_start and self.arm.get_joint_limits_enabled() is not False and any(
+            not lo <= value <= hi for value, (lo, hi) in zip(pose, self.preset, strict=True)
+        ):
+            raise ValueError("主臂起点会被 SDK 裁剪，不能安全锁定当前位置")
         if self.home_mode:
             # Match the existing workbench's bounded return from folded feedback.
             if any(
@@ -40,11 +46,78 @@ class ArmMotion(ArmJog):
             return list(pose)
         return super()._bounded(pose)
 
+    def _before_enable(self, pose: list[float], check: Callable) -> None:
+        if self.latch_start:
+            self.reader._request_state_feedback()
+            check()
+            self.arm.move_js(list(pose))
+
     def prepare(self, check: Callable) -> dict:
         origin = self._prepare(check, lambda message: None)
         self.arm.set_speed_percent(10)
         self.last_target = np.r_[origin, self.feedback_gripper()]
         return {"point": self.last_target.tolist(), "limits": self.limits}
+
+    def leader_boundary_target(self, pose: list) -> np.ndarray:
+        """An inward target for a measured master pose; never widen command limits."""
+        if self.robot != "nero" or getattr(self.reader, "info", {}).get("id") != "can3":
+            raise ValueError("边界衔接仅用于右主臂")
+        point, limits = np.asarray(pose, dtype=float), np.asarray(self.limits, dtype=float).copy()
+        if point.shape != (7,) or limits.shape != (7, 2) or not np.isfinite(point).all():
+            raise ValueError("主臂边界反馈无效")
+        if self.arm.get_joint_limits_enabled() is not False:
+            preset = np.asarray(self.preset, dtype=float)
+            limits[:, 0] = np.maximum(limits[:, 0], preset[:, 0])
+            limits[:, 1] = np.minimum(limits[:, 1], preset[:, 1])
+        if not np.isfinite(limits).all() or np.any(limits[:, 0] >= limits[:, 1]):
+            raise ValueError("主臂边界限位无效")
+        excess = np.maximum(limits[:, 0] - point, point - limits[:, 1])
+        if np.any(excess > math.radians(10)):
+            raise ValueError("主臂边界位置超出回位范围 10°，请现场检查")
+        target = point.copy()
+        # Leave a small inward margin so encoder noise cannot immediately put a
+        # recovered pose back across the boundary. Other joints remain untouched.
+        margin = np.minimum(math.radians(.1), (limits[:, 1] - limits[:, 0]) / 4)
+        low, high = point < limits[:, 0], point > limits[:, 1]
+        target[low] = limits[low, 0] + margin[low]
+        target[high] = limits[high, 1] - margin[high]
+        return target
+
+    def recover_leader_boundary(self, check: Callable, anchor: list | None = None) -> bool:
+        """Use a slow planned move from an enabled master's edge pose into its limits."""
+        if not self.home_mode or self.latch_start:
+            raise ValueError("主臂边界衔接需要回位模式")
+        if not self.limits:
+            self._read_limits(check)
+        observation = self._read_initial(check)
+        pose = observation[0]
+        if anchor is not None and max(abs(a - b) for a, b in zip(pose, anchor, strict=True)) > math.radians(.5):
+            raise ValueError("退出示教时主臂移动，请检查并重新准备")
+        target = self.leader_boundary_target(pose)
+        if np.array_equal(target, pose):
+            return False
+        self._ready(observation)  # Recovery never enables a disabled or faulted arm.
+        self.last_target = np.r_[target, self.feedback_gripper()]
+        check()
+        self.touched = True
+        self.arm.set_speed_percent(10)
+        check()
+        self.arm.move_j(target.tolist())
+        deadline, stable, stamp, previous = time.monotonic() + 5, 0, None, pose
+        while time.monotonic() < deadline:
+            check()
+            observation = self._read_initial(check)
+            current = self._ready(observation)
+            if observation[3] != stamp:
+                inside = np.array_equal(self.leader_boundary_target(current), current)
+                near = np.max(np.abs(np.asarray(current) - target)) <= math.radians(.08)
+                still = np.max(np.abs(np.asarray(current) - previous)) <= math.radians(.05)
+                stable = stable + 1 if inside and near and still else 0
+                if stable >= 3:
+                    return True
+                stamp, previous = observation[3], current
+            time.sleep(.02)
+        raise ValueError("主臂低速回到限位范围超时")
 
     def feedback_gripper(self) -> float:
         # ArmReader has already established fresh gripper feedback. Establish our
@@ -94,7 +167,14 @@ class ArmMotion(ArmJog):
         check()
         self.arm.move_j(target)
 
-    def hold(self) -> None:
+    def move_gripper(self, value: float, check: Callable) -> None:
+        if not math.isfinite(value) or not 0 <= value <= 0.1:
+            raise ValueError("任务起点夹爪开度无效")
+        self.read()
+        check()
+        self.gripper.move_gripper_m(value=value, force=1.0)
+
+    def hold(self, preserve_gripper: bool = False) -> dict | None:
         if not self.touched:
             return
         try:
@@ -115,8 +195,11 @@ class ArmMotion(ArmJog):
                 raise ValueError("停止位置超限，使用电子急停")
             target = [max(lo, min(hi, q)) for q, (lo, hi) in zip(pose, self.limits, strict=True)]
             self.arm.move_j(target)
+            grip = self.feedback_gripper()
+            if preserve_gripper and self.last_target is not None:
+                grip = float(self.last_target[-1])
             if not self.home_mode:
-                self.gripper.move_gripper_m(value=self.feedback_gripper(), force=1.0)
+                self.gripper.move_gripper_m(value=grip, force=1.0)
             deadline, stamp, stable, last = time.monotonic() + 1, observation[3], 0, pose
             while time.monotonic() < deadline:
                 observation = self._observe()
@@ -129,7 +212,7 @@ class ArmMotion(ArmJog):
                         else 0
                     )
                     if stable >= 3:
-                        return
+                        return {"point": [*target, grip], "stamp": observation[3]}
                     stamp, last = observation[3], pose
                 time.sleep(0.02)
             raise ValueError("未确认停止后关节稳定")

@@ -41,11 +41,13 @@ def can_inventory() -> dict:
 
 def camera_attachment(info: dict) -> str:
     if info["backend"] == "opencv":
-        path = Path(info["path"])
+        path = Path(info["path"]).resolve()
         stat = path.stat()
-        device = Path("/sys/class/video4linux") / path.resolve().name / "device"
-        return fingerprint({"device": str(path.resolve()), "inode": stat.st_ino,
-                            "ctime": stat.st_ctime_ns, **usb_identity(device.resolve())})
+        device = Path("/sys/class/video4linux") / path.name / "device"
+        # chmod/setfacl changes ctime without replacing the camera. Device-node
+        # inode and USB generation still detect replacement or reconnection.
+        return fingerprint({"device": str(path), "inode": stat.st_ino,
+                            **usb_identity(device.resolve())})
     serial = info["serial"]
     # Device numbers change after USB reconnection even if its serial is stable.
     identities = [usb_identity(path) for path in Path("/sys/bus/usb/devices").glob("*")

@@ -7,6 +7,11 @@ from pathlib import Path
 
 import numpy as np
 
+from lerobot.utils.recap import load_recap_metadata
+
+from .camera_fallbacks import CameraFallbacks
+from .native_models import NATIVE_MODELS, validate_native
+
 CAMERAS = {
     "head": "head",
     "base_0_rgb": "head",
@@ -16,6 +21,34 @@ CAMERAS = {
     "right_wrist_0_rgb": "right",
 }
 EEF_NAMES = ["eef_x", "eef_y", "eef_z", *[f"rot6d_col{c}_{a}" for c in (0, 1) for a in "xyz"], "gripper"]
+
+
+def action_chunk_settings(raw: dict, settings: dict) -> dict[str, int]:
+    """Keep the checkpoint's training horizon separate from receding-horizon playback."""
+    trained_prediction = raw.get("action_horizon") if raw.get("type") == "fastwam" else raw.get("chunk_size", 50)
+    trained_execution = raw.get("n_action_steps", 50)
+    if (
+        type(trained_prediction) is not int or type(trained_execution) is not int
+        or not 1 <= trained_execution <= trained_prediction <= 100
+    ):
+        raise ValueError("动作段长度必须为 1–100")
+    prediction, execution = trained_prediction, trained_execution
+    # RTC keeps its existing asynchronous queue and scheduling contract.
+    if raw.get("type") in ("pi05", *NATIVE_MODELS) and not settings.get("rtcEnabled", False):
+        prediction = settings.get("predictionSteps", 0)
+        execution = settings.get("executionSteps", 0)
+        if type(prediction) is not int or type(execution) is not int:
+            raise ValueError("预测步数和执行步数必须为整数；0 表示使用模型默认值")
+        prediction = prediction or trained_prediction
+        execution = execution or min(trained_execution, prediction)
+        if not 1 <= execution <= prediction <= trained_prediction:
+            raise ValueError(f"需要 1 ≤ 执行步数 ≤ 预测步数 ≤ 模型训练长度 {trained_prediction}")
+    return {
+        "trained_prediction_steps": trained_prediction,
+        "trained_execution_steps": trained_execution,
+        "prediction_steps": prediction,
+        "execution_steps": execution,
+    }
 
 
 def checkpoint_action_names(path: Path, raw: dict) -> list | None:
@@ -44,11 +77,21 @@ class Contract:
         self.path = Path(path).expanduser().resolve()
         self.config = {key: config[key] for key in ("robot", "arms", "space")}
         self.model_type = config.get("model", "pi05")
-        if self.model_type not in ("pi05", "fastwam"):
-            raise ValueError("本平台支持 π0.5 和 FastWAM")
+        if self.model_type not in ("pi05", "fastwam", *NATIVE_MODELS):
+            raise ValueError("本平台支持 π0.5、FastWAM、Xiaomi、G0.5 和 Cosmos Policy")
         self.raw = json.loads((self.path / "config.json").read_text())
         if self.raw.get("type") != self.model_type:
             raise ValueError("checkpoint 与所选模型类型不一致")
+        self.native_deployment = None
+        if self.model_type in NATIVE_MODELS:
+            if self.config != {"robot": "nero", "arms": "single", "space": "joint"}:
+                raise ValueError("这批原生模型检查点仅适用于 NERO 单右臂、关节空间")
+            self.native_deployment = validate_native(self.path, self.raw)
+        self.recap_metadata = load_recap_metadata(self.path)
+        if self.recap_metadata is not None and (
+            self.model_type != "pi05" or self.raw.get("rtc_training_max_delay", 0) != 0
+        ):
+            raise ValueError("RECAP 首版需要无 RTC 训练的 π0.5 checkpoint")
         self.count = {"nero": 7, "piper": 6}[config["robot"]]
         self.sides = ["left", "right"] if config["arms"] == "dual" else [""]
         base = (
@@ -92,13 +135,17 @@ class Contract:
             self.cameras[key] = role
         if not self.cameras:
             raise ValueError("checkpoint 缺少相机输入")
-        for name in ("model.safetensors", "policy_preprocessor.json", "policy_postprocessor.json"):
+        self.camera_fallbacks = CameraFallbacks(self.path, self.raw.get("camera_fallbacks", {}), self.cameras)
+        required = () if self.native_deployment else ("model.safetensors", "policy_preprocessor.json", "policy_postprocessor.json")
+        for name in required:
             if not (self.path / name).is_file():
                 raise ValueError(f"checkpoint 缺少 {name}")
-        self.steps = int(self.raw.get("n_action_steps", 50))
-        horizon = self.raw.get("action_horizon") if self.model_type == "fastwam" else self.raw.get("chunk_size", 50)
-        if not 1 <= self.steps <= int(horizon) <= 100:
-            raise ValueError("动作段长度必须为 1–100")
+        self.action_chunk = action_chunk_settings(self.raw, config)
+        self.steps = self.action_chunk["execution_steps"]
+        self.prediction_steps = self.action_chunk["prediction_steps"]
+
+    def prediction_options(self) -> dict[str, int]:
+        return {"prediction_steps": self.prediction_steps} if self.model_type in ("pi05", *NATIVE_MODELS) else {}
 
     def bind(self, status: dict) -> tuple[dict, dict]:
         if not status["confirmed"] or status["config"] != self.config:
@@ -114,12 +161,13 @@ class Contract:
         if set(sides) != set(followers):
             raise ValueError("checkpoint 左/右臂与所分配从臂不一致")
         cameras = {d["role"]: d["id"] for d in status["devices"] if d["kind"] == "camera" and d["role"]}
-        if not set(self.cameras.values()) <= cameras.keys():
+        missing = set(self.cameras.values()) - cameras.keys() - self.camera_fallbacks.roles
+        if missing:
             raise ValueError(
-                "缺少模型需要的相机：" + ", ".join(sorted(set(self.cameras.values()) - cameras.keys()))
+                "缺少模型需要的相机：" + ", ".join(sorted(missing))
             )
         return {side: followers[side] for side in sides}, {
-            key: cameras[role] for key, role in self.cameras.items()
+            key: cameras[role] for key, role in self.cameras.items() if role in cameras
         }
 
     def state(self, samples: dict, arms: dict) -> np.ndarray:
@@ -142,7 +190,7 @@ class Contract:
         if (
             result.ndim != 2
             or result.shape[1] != self.dim
-            or not 1 <= len(result) <= self.steps
+            or not 1 <= len(result) <= self.prediction_steps
             or not np.isfinite(result).all()
         ):
             raise ValueError("模型返回的动作形状或数值无效")

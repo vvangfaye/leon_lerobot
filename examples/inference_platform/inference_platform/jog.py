@@ -257,6 +257,7 @@ class ArmJog:
         self.touched = True
         self.arm.set_follower_mode()
         self.following = True
+        self._before_enable(pose, check)
         self.fresh.seen.clear()
         self._read_initial(check)
         deadline = time.monotonic() + 3
@@ -281,6 +282,9 @@ class ArmJog:
                     self.arm.enable()  # Standard Piper has no timeout parameter.
                 last_enable = time.monotonic()
             time.sleep(0.02)
+
+    def _before_enable(self, pose: list[float], check: Callable) -> None:
+        """Optional current-pose latch for a motorized master; ordinary jogs do not send one."""
 
     def _wait_target(self, target: list[float], check: Callable, timeout: float = 5) -> None:
         deadline, last_stamp, settled = time.monotonic() + timeout, None, 0

@@ -25,7 +25,7 @@
   <header class="topbar">
     <div class="brand"><span class="brand-mark">N</span><div><h1>推理平台</h1><span>NERO / Piper</span></div></div>
     <nav aria-label="主导航"><a class="nav-link" href="http://127.0.0.1:7863">模型训练</a><span class="nav-active">实时推理</span></nav>
-    <div class="top-actions"><span class="stage-badge">π0.5 · 推理与保存</span><button id="save-config" class="button compact"><svg><use href="#i-save"/></svg>保存配置</button></div>
+    <div class="top-actions"><span class="stage-badge">模型 · 推理与保存</span><button id="save-config" class="button compact"><svg><use href="#i-save"/></svg>保存配置</button></div>
   </header>
   <div class="setup-bar">
     <div class="setup-stages"><span><b>01</b>配置设备与模型</span><i></i><span><b>02</b>连接与预览</span><i></i><span class="current"><b>03</b>模型执行</span><i></i><span><b>04</b>持续与保存</span></div>
@@ -63,7 +63,7 @@
         </div>
         <p id="space-description" class="field-note">模型输出末端位置、姿态和夹爪动作。</p>
         <label for="model">基座模型</label>
-        <select id="model"><option value="pi05">π0.5 · LeRobot</option><option value="fastwam">FastWAM · LeRobot</option><option value="openwam" disabled>OpenWAM · 暂不接入</option></select>
+        <select id="model"><option value="pi05">π0.5 · LeRobot</option><option value="fastwam">FastWAM · LeRobot</option><option value="xiaomi">Xiaomi-Robotics-1</option><option value="g05">G0.5</option><option value="cosmos">Cosmos Policy</option><option value="openwam" disabled>OpenWAM · 暂不接入</option></select>
         <label for="checkpoint-source">Checkpoint 来源</label>
         <select id="checkpoint-source">
           <option value="outputs">扫描 outputs 文件夹</option>
@@ -84,6 +84,7 @@
         <button type="button" id="load-model" class="button full">加载 π0.5</button>
         <button type="button" id="unload-model" class="text-button" disabled>卸载模型</button>
         <p id="model-message" class="field-note" role="status">加载会校验机械臂、动作表示、相机与归一化配置。</p>
+        <p id="camera-fallback-message" class="field-note" role="status" hidden></p>
       </section>
     </aside>
     <section class="panel vision-panel">
@@ -116,9 +117,16 @@
         <textarea id="task" rows="4" placeholder="例如：pick up the black thing into the box"></textarea>
         <label for="duration">单集测试时长（秒）</label>
         <input id="duration" type="number" min="1" max="600" step="1" inputmode="numeric" value="60">
+        <label for="prediction-steps">每段预测步数</label>
+        <input id="prediction-steps" type="number" min="0" max="100" step="1" inputmode="numeric" value="0">
+        <label for="execution-steps">每段执行步数</label>
+        <input id="execution-steps" type="number" min="0" max="100" step="1" inputmode="numeric" value="0">
+        <p id="action-chunk-note" class="field-note">0 使用模型默认值。执行前若干步后重新读取图像并预测；修改后需重新加载。</p>
+        <label class="switch-row" for="async-enabled"><span>异步预取</span><input id="async-enabled" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+        <p id="async-note" class="field-note">执行当前轨迹时提前预测，已排队动作用于衔接；保留限速与停止保护。异步模式暂不保存运行数据。</p>
         <label class="switch-row" for="rtc-enabled"><span>RTC 连续推理</span><input id="rtc-enabled" type="checkbox" role="switch" checked><span class="switch-track" aria-hidden="true"></span></label>
         <p id="rtc-note" class="field-note">边执行边预测，以未执行动作衔接下一段，减少段间停顿。关闭后使用原逐段模式。</p>
-        <div class="task-summary"><span>单集测试</span><strong>按时长闭环运行，到点自动停止</strong></div>
+        <div class="task-summary"><span>单集测试</span><strong>由主机按时长运行，允许切换到后台</strong></div>
         <div class="task-summary"><span>持续执行</span><strong>闭环运行，直到手动停止</strong></div>
       </section>
       <section class="panel">
@@ -127,21 +135,38 @@
         <p class="field-note" id="record-description">关闭时不保存视频、观测和动作数据。</p>
         <div id="record-fields" hidden><label for="dataset-name">数据集名称</label><input id="dataset-name" placeholder="nero/inference_pick01" spellcheck="false"><label for="output-dir">保存目录</label><input id="output-dir" placeholder="默认：outputs/inference" spellcheck="false"><p class="field-note">每次执行生成独立目录，保存 RGB 视频、状态、实际控制动作与模型原始预测。</p></div>
       </section>
+      <section class="panel">
+        <div class="panel-heading"><h2>RL 经验采集</h2></div>
+        <label class="switch-row" for="rl-enabled"><span>记录自主尝试与任务结果</span><input id="rl-enabled" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+        <p class="field-note">开启后自动保存，RTC 关闭；支持 NERO 右从臂关节空间 π0.5。停止或超时不会自动判定任务结果。</p>
+        <label class="switch-row" for="intervention-enabled"><span>允许右主臂人工干预</span><input id="intervention-enabled" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+        <label class="switch-row" for="master-sync-enabled"><span>自动同步右主臂</span><input id="master-sync-enabled" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+        <p class="field-note">开启后，“回到任务起点”会先移动从臂，再对齐主臂，两臂保持使能，不启动策略。开始和交还策略时也会对齐；主臂自动运动期间请勿扶住。按 H 并等“人工接管就绪”后再拖动，交还策略前松开主臂。</p>
+        <p class="field-note">需连接右主臂 can3。接管采用相对关节移动，无需预先对齐；准备就绪后再拖动主臂。人工接管期间保持页面前台，模型不会同时发动作。</p>
+        <p id="intervention-status" class="field-note" role="status">人工干预未开启</p>
+        <div class="device-actions"><button id="takeover-human" type="button" class="button" disabled>人工接管 · H</button><button id="resume-policy" type="button" class="button" disabled>交还策略 · P</button></div>
+        <div id="rl-result" hidden>
+          <p id="rl-status" class="field-note" role="status"></p>
+          <div class="device-actions"><button id="rl-success" type="button" class="button">本集成功</button><button id="rl-failure" type="button" class="button">本集失败</button></div>
+        </div>
+      </section>
       <section class="panel runtime-panel">
         <div class="panel-heading"><h2>运行状态</h2></div>
         <dl><div><dt>设备</dt><dd id="runtime-devices">等待连接</dd></div><div><dt>模型</dt><dd id="runtime-model">未加载</dd></div><div><dt>推理耗时</dt><dd id="runtime-latency">— ms</dd></div><div><dt>运行时长</dt><dd id="runtime-elapsed">00:00</dd></div><div><dt>已执行段</dt><dd id="runtime-chunks">0</dd></div></dl>
+        <p id="async-status" class="field-note" role="status" hidden></p>
         <p id="record-result" class="checkpoint-detail" role="status" hidden></p>
         <button type="button" id="disconnect-all" class="button full" disabled>断开全部设备</button>
         <p class="field-note">单独失能某条机械臂（断开关节与夹爪动力）：</p>
         <div id="arm-disable-list" class="arm-disable-list"></div>
-        <p class="field-note">只控制已确认的从臂。运行时保留页面；切换到后台或关闭页面会请求停止。</p>
+        <p class="field-note">模型控制已确认的从臂，开启同步时也控制右主臂；收起按钮处理所有已分配的主从臂。单集测试可切到后台；持续执行和回位需保持页面在前台。关闭或刷新页面仍会请求停止。</p>
       </section>
     </aside>
   </form>
   <footer class="control-bar">
     <div class="control-status"><span class="status-light"></span><div><strong id="inference-message" role="status">等待模型加载</strong><span id="save-status" role="status" aria-live="polite">配置仅保存在当前浏览器</span></div></div>
     <div class="control-buttons">
-      <button id="home-motion" class="button motion-button" disabled title="仅已确认的从臂，速度 10%"><svg><use href="#i-home"/></svg><span>回到初始位置</span></button>
+      <button id="home-motion" class="button motion-button" disabled title="从臂回到任务起点及夹爪开度；开启主臂同步时再自动对齐右主臂，两臂保持使能，不启动策略"><svg><use href="#i-home"/></svg><span>回到任务起点</span></button>
+      <button id="park-motion" class="button motion-button" disabled title="已分配的主从臂依次低速收起，全部到位停稳后才失能关节与夹爪"><svg><use href="#i-home"/></svg><span id="park-motion-label">主从臂收起并失能</span></button>
       <button id="single-motion" class="button motion-button" disabled title="按上方设置时长闭环运行，到点自动停止"><svg><use href="#i-step"/></svg><span>单集测试<small>按时长运行</small></span></button>
       <button id="continuous-motion" class="button primary motion-button" disabled title="每段结束后重新观测，直到停止"><svg><use href="#i-play"/></svg><span>持续执行</span></button>
       <button id="stop-motion" class="button stop motion-button" disabled title="停止微动、模型执行或回位"><svg><use href="#i-stop"/></svg><span>停止执行</span><kbd>Esc</kbd></button>

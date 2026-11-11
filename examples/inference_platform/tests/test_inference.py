@@ -60,6 +60,8 @@ class SimReader:
                 raise ValueError("partial send failed")
         if operation == "home":
             self.q = np.asarray(value)
+        if operation == "gripper":
+            self.grip = value
         if operation == "hold" and self.fail_hold:
             raise ValueError("hold failed")
 
@@ -126,6 +128,7 @@ class RuntimeTests(unittest.TestCase):
             lease_path=self.root / "lease",
         )
         self.runtime = InferenceRuntime(self.manager, SimPolicy)
+        self.runtime.diagnostics_root = self.root / "diagnostics"
         self.addCleanup(self.manager.close)
         self.addCleanup(self.runtime.close)
         self.manager.scan(self.config)
@@ -257,11 +260,11 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(policy.closed)
         self.assertEqual(self.runtime.model_state, "ready")
 
-    def test_no_browser_heartbeat_never_prepares(self):
+    def test_continuous_without_browser_heartbeat_never_prepares(self):
         self.load()
         self.heartbeat_stop.set()
         self.renew.join()
-        self.runtime.start("single", self.settings, self.runtime.revision)
+        self.runtime.start("continuous", self.settings, self.runtime.revision)
         self.wait(lambda: not self.runtime.thread.is_alive())
         self.assertEqual(self.readers["arm"].commands, [])
         self.assertEqual(self.runtime.job.phase, "stopped")
@@ -317,11 +320,52 @@ class RuntimeTests(unittest.TestCase):
         self.wait(lambda: self.manager.workers["other"].snapshot()["phase"] == "ready")
         self.manager.assign("other", "right_leader", self.manager.revision)
         self.manager.confirm(self.manager.revision, True)
+        self.runtime.task_start = {"robot": "nero", "right": {"joint_radians": [0.1] * 7, "gripper_m": 0.035}}
         result = self.run_once("home")
         self.assertEqual(result["job"]["phase"], "done", result)
-        np.testing.assert_allclose(np.degrees(self.readers["arm"].q), [0, -100, 0, 120, 0, 0, 90])
+        np.testing.assert_allclose(self.readers["arm"].q, [0.1] * 7)
+        self.assertEqual(self.readers["arm"].grip, 0.035)
         self.assertEqual(self.readers["other"].commands, [])
         self.assertNotIn("send", self.readers["arm"].commands)
+        self.assertNotIn("park_disable", self.readers["arm"].commands)
+
+    def test_missing_task_start_does_not_fall_back_to_park(self):
+        with self.assertRaisesRegex(ValueError, "未配置.*任务.*起点"):
+            self.runtime.start("home", self.settings, self.runtime.revision)
+        self.assertEqual(self.readers["arm"].commands, [])
+
+    def test_old_browser_cannot_invoke_changed_return_semantics(self):
+        app = create_platform_app(devices=self.manager, runtime=self.runtime)
+        response = app.test_client().post("/api/inference/home", json={
+            "revision": self.runtime.revision, "settings": self.settings,
+        }, headers={"X-Platform-Request": "1"})
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("刷新", response.get_json()["error"])
+        self.assertEqual(self.readers["arm"].commands, [])
+
+    def test_park_uses_folded_pose_then_holds_then_disables(self):
+        self.runtime.task_start = {"robot": "nero", "right": {"joint_radians": [0.1] * 7, "gripper_m": 0.035}}
+        result = self.run_once("park")
+        self.assertEqual(result["job"]["phase"], "done", result)
+        np.testing.assert_allclose(np.degrees(self.readers["arm"].q), [0, -100, 0, 120, 0, 0, 90])
+        self.assertEqual(self.readers["arm"].commands[-2:], ["hold", "park_disable"])
+        self.assertNotIn("gripper", self.readers["arm"].commands)
+        self.assertFalse(self.manager.confirmed)
+
+    def test_park_does_not_disable_when_stop_not_confirmed(self):
+        self.readers["arm"].fail_hold = True
+        result = self.run_once("park")
+        self.assertEqual(result["job"]["phase"], "error", result)
+        self.assertTrue(result["job"]["recovery"])
+        self.assertNotIn("park_disable", self.readers["arm"].commands)
+
+    def test_park_does_not_touch_unassigned_connected_arm(self):
+        self.manager.open("other", self.manager.revision)
+        self.wait(lambda: self.manager.workers["other"].snapshot()["phase"] == "ready")
+        self.manager.confirm(self.manager.revision, True)
+        result = self.run_once("park")
+        self.assertEqual(result["job"]["phase"], "done", result)
+        self.assertEqual(self.readers["other"].commands, [])
 
     def test_changed_configuration_and_stale_start_rejected(self):
         self.load()
@@ -465,6 +509,18 @@ class AdapterTests(unittest.TestCase):
             self.assertAlmostEqual(self.arm.pose[0], 0.005)
             self.assertNotIn("estop", self.arm.calls)
 
+    def test_piper_return_does_not_use_nero_feedback_mode(self):
+        from inference_platform.hardware import ArmReader
+
+        adapter = self.adapter(robot="piper", home=True)
+        reader = ArmReader.__new__(ArmReader)
+        reader.arm, reader.robot, reader.limits, reader.gripper = (
+            adapter.arm, "piper", adapter.preset, adapter.gripper,
+        )
+        reader.teaching = False
+        result = reader.control("prepare", True, lambda: None)
+        self.assertEqual(len(result["point"]), 7)
+
     def test_stale_feedback_stop_uses_estop(self):
         adapter = self.adapter()
         adapter.prepare(lambda: None)
@@ -491,3 +547,12 @@ class AdapterTests(unittest.TestCase):
         adapter.home(target, lambda: None)
         adapter.hold()
         self.assertEqual(self.grip.moves, [])
+
+    def test_takeover_pause_preserves_commanded_grip_instead_of_contact_width(self):
+        adapter = self.adapter()
+        adapter.prepare(lambda: None)
+        adapter.last_target[-1] = .01
+        self.grip.width = .03
+        held = adapter.hold(preserve_gripper=True)
+        self.assertEqual(held["point"][-1], .01)
+        self.assertEqual(self.grip.moves[-1], .01)

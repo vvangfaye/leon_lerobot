@@ -1,5 +1,82 @@
 "use strict";
 
+function createCameraPoller({load, onFrame, onFailure, interval = 250, timeout = 1000,
+  now = Date.now, schedule = setTimeout, cancel = clearTimeout}) {
+  if (interval < 250) throw new Error("Camera previews are limited to four requests per second");
+  const jobs = new Map();
+  function remove(id, job) {
+    jobs.delete(id);
+    if (job.timer != null) cancel(job.timer);
+    job.controller?.abort();
+  }
+  async function run(id, job) {
+    if (jobs.get(id) !== job || job.running) return;
+    job.timer = null;
+    job.running = true;
+    const started = now(), revision = job.revision, generation = job.generation, item = job.item;
+    const controller = new AbortController();
+    job.controller = controller;
+    const deadline = schedule(() => controller.abort(), timeout);
+    try {
+      const result = await load(item, revision, controller.signal);
+      if (jobs.get(id) === job && job.generation === generation) onFrame(item, revision, result);
+    } catch (error) {
+      if (jobs.get(id) === job && job.generation === generation) onFailure(item, error);
+    } finally {
+      cancel(deadline);
+      job.running = false;
+      job.controller = null;
+      if (jobs.get(id) === job) job.timer = schedule(() => run(id, job), Math.max(0, interval - (now() - started)));
+    }
+  }
+  return {
+    update(items, revision) {
+      const active = new Set(items.map(item => item.id));
+      for (const [id, job] of jobs) if (!active.has(id)) remove(id, job);
+      for (const item of items) {
+        let job = jobs.get(item.id);
+        if (!job) {
+          job = {item, revision, generation: 0, running: false, timer: null, controller: null};
+          jobs.set(item.id, job);
+          run(item.id, job);
+        } else {
+          job.item = item;
+          if (job.revision !== revision) {
+            job.revision = revision;
+            job.generation += 1;
+            job.controller?.abort();
+          }
+        }
+      }
+    },
+    close() { for (const [id, job] of jobs) remove(id, job); },
+  };
+}
+
+function cameraPreviewState({online, phase, attachment, entry, failed = false, now = Date.now()}) {
+  const attached = phase === "ready";
+  const sameAttachment = entry && entry.attachment === attachment;
+  const age = sameAttachment ? Math.max(0, now - entry.time) : Infinity;
+  const show = attached && sameAttachment && age < 5000;
+  const fresh = Boolean(show && online && !failed && age < 1000);
+  let label;
+  if (!attached) label = phase ? ({closed:"未连接", connecting:"连接中", waiting:"等待反馈", error:"连接异常"}[phase] || phase) : "未分配";
+  else if (!online) label = "状态请求异常 · 画面未确认更新";
+  else if (fresh) label = "实时";
+  else if (age >= 5000 && sameAttachment) label = "预览已过期 · 相机仍连接";
+  else label = "预览延迟 · 相机仍连接";
+  return {show: Boolean(show), fresh, age, label};
+}
+
+function retainPreviewFailure(frames, failures, identity) {
+  failures.add(identity);
+  return frames.get(identity);
+}
+
+if (typeof module === "object" && module.exports) {
+  module.exports = {createCameraPoller, cameraPreviewState, retainPreviewFailure};
+} else
+
 (() => {
   const $ = (id) => document.getElementById(id);
   if (!document.querySelector('meta[name="platform-ui-version"][content="5"]')) {
@@ -32,6 +109,29 @@
   let configError = "";
   const cards = new Map();
   const frames = new Map();
+  const frameFailures = new Set();
+  const framePoller = createCameraPoller({
+    async load(item, revision, signal) {
+      const query = new URLSearchParams({id: item.id, revision});
+      const response = await fetch(`/api/devices/frame?${query}`, {signal});
+      if (response.status !== 200) throw new Error("画面暂时不可用");
+      const blob = await response.blob();
+      if (!blob.size || !blob.type.startsWith("image/")) throw new Error("画面响应无效");
+      return blob;
+    },
+    onFrame(item, revision, blob) {
+      if (state.revision !== revision) return;
+      const previous = frames.get(item.id);
+      frames.set(item.id, {url: URL.createObjectURL(blob), time: Date.now(), revision, attachment: item.attachment});
+      frameFailures.delete(item.id);
+      paintFrames();
+      if (previous) URL.revokeObjectURL(previous.url);
+    },
+    onFailure(item) {
+      retainPreviewFailure(frames, frameFailures, item.id);
+      paintFrames();
+    },
+  });
   const jogErrors = new Map();
   const autoOpened = new Set();
   const currentConfig = () => ({
@@ -344,7 +444,7 @@
       ? "执行中，停止并停稳后可修改配置。"
       : "连接后仍可修改；单/双臂、关节/EEF 保留连接。切换型号仅需重连机械臂，用途分配保留。");
     $("device-config-message").className = configError || serviceError ? "config-issue" : "field-note";
-    const status = !online ? "服务连接中断" : moving ? "运行中" : state.confirmed ? "用途已确认"
+    const status = !online ? "状态请求异常" : moving ? "运行中" : state.confirmed ? "用途已确认"
       : state.active ? "待确认用途" : "未连接";
     $("device-status").textContent = status;
     $("runtime-devices").textContent = status;
@@ -370,7 +470,7 @@
       $(`camera-${role}-status`).textContent = deviceLabel("camera", role);
     }
     const cameras = state.devices.filter((item) => item.kind === "camera" && item.phase === "ready" && item.role);
-    $("preview-status").textContent = online && cameras.length ? `${cameras.length} 路实时预览 · RGB` : "等待相机连接";
+    $("preview-status").textContent = !online ? "预览状态请求异常" : cameras.length ? `${cameras.length} 路预览 · RGB` : "等待相机连接";
     $("disconnect-all").disabled = moving || busy || !online || !state.active || state.scanning;
     $("dialog-disconnect").disabled = $("disconnect-all").disabled;
     $("scan-devices").disabled = busy || !online || state.active || state.scanning;
@@ -444,25 +544,30 @@
     renderArmDisableList(moving, needsScan);
     paintFrames();
   }
-  function putImage(image, placeholder, entry) {
-    const ready = online && entry && Date.now() - entry.time < 600 && entry.revision === state.revision;
-    image.hidden = !ready;
-    placeholder.hidden = Boolean(ready);
-    if (ready && image.getAttribute("src") !== entry.url) image.src = entry.url;
-    if (!ready) image.removeAttribute("src");
+  function putImage(image, placeholder, item) {
+    const entry = item && frames.get(item.id);
+    const view = cameraPreviewState({online, phase: item?.phase, attachment: item?.attachment, entry,
+      failed: item && frameFailures.has(item.id)});
+    image.hidden = !view.show;
+    image.style.opacity = view.fresh ? "1" : ".55";
+    placeholder.hidden = view.show;
+    const placeholderLabel = placeholder.querySelector("strong, span");
+    if (placeholderLabel) placeholderLabel.textContent = view.label;
+    else placeholder.textContent = view.label;
+    if (view.show && image.getAttribute("src") !== entry.url) image.src = entry.url;
+    if (!view.show) image.removeAttribute("src");
+    return view;
   }
   function paintFrames() {
     for (const item of state.devices.filter((entry) => entry.kind === "camera")) {
       const card = cards.get(item.id);
-      putImage(card.preview, card.placeholder, item.phase === "ready" ? frames.get(item.id) : null);
+      putImage(card.preview, card.placeholder, item);
     }
     for (const figure of document.querySelectorAll("[data-camera-role]")) {
       const item = assigned("camera", figure.dataset.cameraRole);
-      const frame = item?.phase === "ready" ? frames.get(item.id) : null;
-      putImage(figure.querySelector("img"), figure.querySelector(".camera-empty"), frame);
-      figure.querySelector(".frame-status").textContent = !online ? "状态未知" : item?.phase === "ready"
-        && frame && Date.now() - frame.time < 600 ? `${item.sample.width} × ${item.sample.height} · 实时`
-        : item ? phases[item.phase] : "未分配";
+      const view = putImage(figure.querySelector("img"), figure.querySelector(".camera-empty"), item);
+      figure.querySelector(".frame-status").textContent = view.fresh
+        ? `${item.sample.width} × ${item.sample.height} · 实时` : view.label;
     }
   }
   async function pollStatus() {
@@ -475,40 +580,30 @@
         const next = await response.json();
         if (!busy && state.revision === revision) accept(next);
       } catch (_) {
-        if (!busy) { online = false; $("acknowledge-devices").checked = false; render(); }
+        if (!busy) {
+          online = false;
+          serviceError = "设备状态请求暂时失败，正在重试；不代表相机已断开。";
+          $("acknowledge-devices").checked = false;
+          render();
+        }
       }
     }
     setTimeout(pollStatus, 500);
   }
-  async function pollFrames() {
+  function pollFrames() {
     const revision = state.revision;
     const cameras = online && !document.hidden ? state.devices.filter((item) =>
       item.kind === "camera" && item.phase === "ready" && (dialog.open || item.role)) : [];
-    await Promise.all(cameras.map(async (item) => {
-      try {
-        const query = new URLSearchParams({id: item.id, revision});
-        const response = await fetch(`/api/devices/frame?${query}`, {signal: AbortSignal.timeout(1500)});
-        if (response.status !== 200) throw new Error("画面不可用");
-        const blob = await response.blob();
-        if (state.revision !== revision) return;
-        const previous = frames.get(item.id);
-        frames.set(item.id, {url: URL.createObjectURL(blob), time: Date.now(), revision});
-        paintFrames();
-        if (previous) URL.revokeObjectURL(previous.url);
-      } catch (_) {
-        const previous = frames.get(item.id);
-        if (previous) URL.revokeObjectURL(previous.url);
-        frames.delete(item.id);
-      }
-    }));
+    framePoller.update(cameras, revision);
     for (const [id, value] of frames) {
-      if (!cameras.some((item) => item.id === id)) {
+      if (!state.devices.some((item) => item.id === id && item.attachment === value.attachment)) {
         URL.revokeObjectURL(value.url);
         frames.delete(id);
+        frameFailures.delete(id);
       }
     }
     paintFrames();
-    setTimeout(pollFrames, 120);
+    setTimeout(pollFrames, 250);
   }
   for (const id of ["manage-arms", "manage-cameras"]) $(id).addEventListener("click", () => {
     dialog.showModal();

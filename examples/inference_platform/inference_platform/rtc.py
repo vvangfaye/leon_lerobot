@@ -150,6 +150,7 @@ def run_rtc(runtime: Any, kind: str, settings: dict, limits: np.ndarray, options
                 "state": observation["state"],
                 "images": observation["images"],
                 "task": settings["task"],
+                **runtime.contract.prediction_options(),
                 "rtc": options.policy_config(),
                 "prefix": prefix,
                 "inference_delay": delay,

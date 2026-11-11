@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
+
+from .experience import Experience
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[3] / "outputs" / "inference"
 
@@ -37,6 +41,13 @@ class Recording:
             "action.commanded": {"dtype": "float32", "shape": (1,), "names": ["command_sent"]},
             "observation.elapsed": {"dtype": "float32", "shape": (1,), "names": ["seconds"]},
         }
+        if settings.get("interventionEnabled"):
+            features.update({
+                "action.intervention": {"dtype": "float32", "shape": (1,), "names": ["human_command"]},
+                "control.source": {"dtype": "int64", "shape": (1,), "names": ["policy_0_human_1_transition_2"]},
+                "control.segment_id": {"dtype": "int64", "shape": (1,), "names": ["segment"]},
+            })
+        self.interventions = bool(settings.get("interventionEnabled"))
         for key, image in first["images"].items():
             features[key] = {"dtype": "video", "shape": image.shape, "names": ["height", "width", "channels"]}
         self.dataset = LeRobotDataset.create(
@@ -54,10 +65,22 @@ class Recording:
         self.error = None
         self.frames = 0
         self.started = time.monotonic()
+        self.observation_lock = threading.Lock()
+        self.latest_observation: dict | None = None
+        self.experience = (
+            Experience(self.path, contract, self.task, {
+                **settings.get("_rl_context", {}),
+                **({"initial_control": first["control"]} if self.interventions else {}),
+            })
+            if settings.get("rlEnabled")
+            else None
+        )
         self.thread = threading.Thread(target=self._run, daemon=True, name="inference-recorder")
         self.manifest = {
             "checkpoint": str(contract.path),
             "config": contract.config,
+            "action_chunk": dict(getattr(contract, "action_chunk", {})),
+            "camera_sources": copy.deepcopy(first.get("camera_sources", {})),
             "task": self.task,
             "fps": 30,
             "status": "recording",
@@ -82,6 +105,89 @@ class Recording:
         )
         self._manifest()
 
+    def policy_observation(self, check: Callable[[], None]) -> dict:
+        """Use an actually recorded observation as the policy input, without guessing timestamps."""
+        deadline = time.monotonic() + 1
+        while True:
+            check()
+            if self.error:
+                raise ValueError(f"录制异常：{self.error}")
+            with self.observation_lock:
+                observation = self.latest_observation
+            if observation is not None and time.monotonic() - observation["captured"] < 0.5:
+                return copy.deepcopy(observation)
+            if self.stop.is_set() or time.monotonic() >= deadline:
+                raise ValueError("没有可用于策略输入的已保存新观测")
+            self.stop.wait(0.005)
+
+    def begin_policy_chunk(
+        self,
+        actions: np.ndarray,
+        elapsed_ms: float,
+        observation: dict,
+        points: np.ndarray,
+        durations: np.ndarray,
+        clamped: bool,
+    ) -> int:
+        chunk_id = len(self.manifest["chunks"]) + 1
+        planned_at = time.monotonic()
+        self.manifest["chunks"].append(
+            {
+                "at": planned_at - self.started,
+                "planned_at": planned_at,
+                "inference_ms": elapsed_ms,
+                "predicted_actions": actions.tolist(),
+                "execution_steps": len(durations),
+                "full_prediction_execution": len(durations) == len(actions),
+                "schema_version": 1,
+                "chunk_id": chunk_id,
+                "observation": {
+                    "frame_index": observation["recorded_frame_index"],
+                    "observed_at": observation["captured"],
+                    "camera_timestamps": dict(observation["camera_timestamps"]),
+                    "camera_sources": copy.deepcopy(observation.get("camera_sources", {})),
+                    "feedback_timestamps": dict(observation["feedback_timestamps"]),
+                    "state": observation["state"].tolist(),
+                },
+                "plan": {
+                    "points": points.reshape(len(points), -1).tolist(),
+                    "durations": durations.tolist(),
+                    "action_domain": "velocity_limited_interpolation",
+                    "clamped": bool(clamped),
+                },
+                "execution": {
+                    "started_at": None,
+                    "ended_at": None,
+                    "completed": False,
+                    "first_command_id": None,
+                    "last_command_id": None,
+                    "commands": [],
+                },
+            }
+        )
+        self._manifest()
+        return chunk_id
+
+    def finish_policy_chunk(
+        self,
+        chunk_id: int,
+        started_at: float,
+        completed: bool,
+        commands: list[dict],
+    ) -> None:
+        chunk = self.manifest["chunks"][chunk_id - 1]
+        if chunk.get("chunk_id") != chunk_id:
+            raise ValueError("策略动作段编号不一致")
+        chunk["execution"] = {
+            "started_at": started_at,
+            "ended_at": time.monotonic(),
+            "completed": bool(completed),
+            "first_command_id": commands[0]["id"] if commands else None,
+            "last_command_id": commands[-1]["id"] if commands else None,
+            "commands": copy.deepcopy(commands),
+        }
+        self._manifest()
+
     def _run(self) -> None:
         due = time.monotonic()
         try:
@@ -90,16 +196,33 @@ class Recording:
                 if now - due > 0.5:
                     raise ValueError("录制写入超过 0.5 秒未跟上，已停止执行")
                 obs = self.capture()
-                action, commanded = self.command()
+                if self.experience:
+                    sent = obs.get("command_snapshot")
+                    action = None if sent is None else np.asarray(sent["action"], dtype=np.float32)
+                    commanded = sent is not None and sent["source"] in ("policy", "human")
+                else:
+                    action, commanded = self.command()
+                actual = obs["state"].copy() if action is None else action.copy()
                 frame = {
                     "observation.state": obs["state"].copy(),
-                    "action": obs["state"].copy() if action is None else action.copy(),
+                    "action": actual,
                     "action.commanded": np.asarray([float(commanded)], dtype=np.float32),
                     "observation.elapsed": np.asarray([now - self.started], dtype=np.float32),
                     "task": self.task,
                     **{key: image.copy() for key, image in obs["images"].items()},
                 }
+                if self.interventions:
+                    control = obs["control"]
+                    frame.update({
+                        "action.intervention": np.asarray([float(sent is not None and sent["source"] == "human")], dtype=np.float32),
+                        "control.source": np.asarray([{"policy": 0, "human": 1, "transition": 2}[control["source"]]], dtype=np.int64),
+                        "control.segment_id": np.asarray([control["id"]], dtype=np.int64),
+                    })
                 self.dataset.add_frame(frame)
+                if self.experience:
+                    self.experience.frame(self.frames, obs, actual)
+                with self.observation_lock:
+                    self.latest_observation = {**obs, "recorded_frame_index": self.frames}
                 self.frames += 1
                 due += 1 / 30
                 self.stop.wait(max(0, due - time.monotonic()))
@@ -110,6 +233,8 @@ class Recording:
         self.stop.set()
         self.thread.join(5)
         if self.thread.is_alive():
+            if self.experience:
+                self.experience.invalidate("录制线程未能完成保存")
             raise ValueError(f"录制线程未退出，原始数据保留在 {self.path}")
         errors = []
         try:
@@ -125,6 +250,10 @@ class Recording:
         if errors:
             self.manifest.update(status="save_error", message="；".join(errors), frames=self.frames)
             self._manifest()
+            if self.experience:
+                self.experience.finish("error", message, self.frames, "；".join(errors))
             raise ValueError("；".join(errors))
         self.manifest.update(status=status, message=message, frames=self.frames, recording_error=self.error)
         self._manifest()
+        if self.experience:
+            self.experience.finish(status, message, self.frames, self.error)

@@ -12,6 +12,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .contracts import action_chunk_settings
+from .native_models import NATIVE_MODELS, native_policy
+
+
+def make_policy_process(path: str) -> object:
+    model = json.loads((Path(path) / "config.json").read_text()).get("type")
+    return native_policy(path) if model in NATIVE_MODELS else PolicyProcess(path)
+
 
 def policy_worker(pipe: Any, path: str) -> None:
     # Everything must be local: the selected checkpoint includes its processors
@@ -35,10 +43,15 @@ def policy_worker(pipe: Any, path: str) -> None:
             TransitionKey,
             create_transition,
         )
+        from lerobot.utils.recap import condition_recap_task, load_recap_metadata
 
         torch.set_num_threads(4)
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        model_type = json.loads((Path(path) / "config.json").read_text())["type"]
+        saved_config = json.loads((Path(path) / "config.json").read_text())
+        model_type = saved_config["type"]
+        recap_metadata = load_recap_metadata(path)
+        if recap_metadata is not None and model_type != "pi05":
+            raise ValueError("RECAP requires a PI05 checkpoint")
         if model_type == "pi05":
             from lerobot.policies.pi05.configuration_pi05 import PI05Config
             from lerobot.policies.pi05.modeling_pi05 import PI05Policy
@@ -87,10 +100,21 @@ def policy_worker(pipe: Any, path: str) -> None:
                 post.reset()
                 pipe.send({"ok": True})
                 continue
-            obs = {"observation.state": torch.from_numpy(request["state"]), "task": request["task"]}
+            if model_type == "pi05":
+                chunk = action_chunk_settings(saved_config, {
+                    "predictionSteps": request.get("prediction_steps", 0),
+                })
+                # Sequence length is dynamic; weights and saved config stay unchanged.
+                cfg.chunk_size = chunk["prediction_steps"]
+            obs = {
+                "observation.state": torch.from_numpy(request["state"]),
+                "task": condition_recap_task(request["task"], recap_metadata),
+            }
             for key, rgb in request["images"].items():
                 obs[key] = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).float() / 255
             options = request.get("rtc")
+            if options and recap_metadata is not None:
+                raise ValueError("RECAP 首版请关闭 RTC")
             if options and model_type != "pi05":
                 raise ValueError("FastWAM 尚未接入 RTC，请关闭 RTC 后运行")
             if options != active_rtc:
@@ -125,7 +149,9 @@ def policy_worker(pipe: Any, path: str) -> None:
                     kwargs = {"prev_chunk_left_over": prefix,
                               "inference_delay": int(request.get("inference_delay", 0)),
                               "execution_horizon": options["execution_horizon"]}
-                actions = policy.predict_action_chunk(batch, **kwargs)[:, : cfg.n_action_steps]
+                actions = policy.predict_action_chunk(batch, **kwargs)
+                if model_type != "pi05" or options:
+                    actions = actions[:, : cfg.n_action_steps]
                 # Run the saved postprocessor over the full chunk, including its
                 # shared relative-action anchor, before returning physical units.
                 actions = post(actions).squeeze(0).float().cpu().numpy()
@@ -173,6 +199,9 @@ class PolicyProcess:
 
     def load(self, check: Callable) -> dict:
         return self.receive(check, 300)
+
+    def is_alive(self) -> bool:
+        return self.process.is_alive()
 
     def call(self, request: dict, check: Callable) -> dict:
         with self.call_lock:
