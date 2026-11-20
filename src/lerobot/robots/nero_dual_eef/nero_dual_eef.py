@@ -119,6 +119,10 @@ def solve_ik(
 
     lower = np.maximum(limits[:, 0], seed7 - max_joint_step_rad)
     upper = np.minimum(limits[:, 1], seed7 + max_joint_step_rad)
+    # Addition/subtraction can round an endpoint outward by one float64 ULP.
+    # Move only such endpoints inward; never relax the declared step bound.
+    lower = np.where(seed7 - lower > max_joint_step_rad, np.nextafter(lower, seed7), lower)
+    upper = np.where(upper - seed7 > max_joint_step_rad, np.nextafter(upper, seed7), upper)
 
     def errors(q):
         x, y, z, roll, pitch, yaw = fk_from_mdh(_MDH, [float(v) for v in q])
