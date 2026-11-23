@@ -25,7 +25,13 @@ from .runtime import Runtime
 @contextmanager
 def claim_channel(channel: str) -> Iterator[Any]:
     """Hold one service-instance lock for the lifetime of a CAN connection."""
-    with Path(f"/tmp/lerobot-nero-mcp-{channel}.lock").open("a") as lockfile:
+    path = Path(f"/tmp/lerobot-nero-mcp-{channel}.lock")
+    try:
+        lockfile = path.open("xb")
+    except FileExistsError:
+        # Linux flock needs no write access to the existing lock file.
+        lockfile = path.open("rb")
+    with lockfile:
         try:
             fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
