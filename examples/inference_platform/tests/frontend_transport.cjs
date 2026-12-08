@@ -3,7 +3,75 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const {createCameraPoller, cameraPreviewState, retainPreviewFailure} = require("../inference_platform/static/devices.js");
-const {createHeartbeatLoop, stopForBackground, parkingArmRoles, actionChunkMatches} = require("../inference_platform/static/inference.js");
+const {createHeartbeatLoop, stopForBackground, parkingArmRoles, actionChunkMatches,
+  loadedConfigurationMismatch, executionBlockReason} = require("../inference_platform/static/inference.js");
+const {loadedSettingsPatch} = require("../inference_platform/static/platform.js");
+
+const loadedFixture = () => ({version:1, model_state:"ready", model:"xiaomi", checkpoint:"/model",
+  config:{robot:"nero",arms:"single",space:"joint"}, async:{enabled:false},
+  action_chunk:{trained_prediction_steps:30,trained_execution_steps:5,prediction_steps:30,execution_steps:5}});
+const loadedConfig = () => ({model:"xiaomi",path:"/model",robot:"nero",arms:"single",space:"joint",
+  asyncEnabled:false,rtcEnabled:false,predictionSteps:0,executionSteps:5,task:"pick"});
+
+test("disabled execution explains a synchronous/async mismatch precisely", () => {
+  const state = loadedFixture(), config = {...loadedConfig(),asyncEnabled:true};
+  assert.match(loadedConfigurationMismatch(state,config), /已加载同步模式.*页面选择异步预取/);
+  assert.match(executionBlockReason(state,config), /使用已加载配置/);
+  assert.equal(executionBlockReason(state,loadedConfig()), "");
+});
+
+test("disabled execution distinguishes changed horizons and an empty task", () => {
+  const state = loadedFixture();
+  assert.match(executionBlockReason(state,{...loadedConfig(),executionSteps:10}), /预测 30 步、执行 5 步/);
+  assert.match(executionBlockReason(state,{...loadedConfig(),task:"  "}), /填写任务指令/);
+  assert.match(loadedConfigurationMismatch(state,{...loadedConfig(),path:"/other"}), /checkpoint/);
+  assert.match(loadedConfigurationMismatch(state,{...loadedConfig(),space:"eef"}), /动作空间/);
+});
+
+test("readiness explanations retain hardware and active-job gates", () => {
+  const state=loadedFixture(), config=loadedConfig();
+  assert.match(executionBlockReason(state,config,{confirmed:false}), /确认本次设备用途/);
+  assert.match(executionBlockReason({...state,job:{active:true}},config), /任务正在运行/);
+  assert.match(executionBlockReason(state,config,{devicesOnline:false}), /设备状态连接中断/);
+});
+
+test("loaded setting alignment resolves async mismatch without changing the task", () => {
+  const state=loadedFixture(), config={...loadedConfig(),asyncEnabled:true,task:"keep my task"};
+  const before=JSON.stringify(config);
+  const patch=loadedSettingsPatch(config,state);
+  assert.equal(patch.asyncEnabled,false);
+  assert.equal(patch.task,undefined);
+  assert.equal(JSON.stringify(config),before);
+  assert.equal(actionChunkMatches(state,{...config,...patch}),true);
+});
+
+test("loaded setting alignment preserves default-zero values that already match", () => {
+  const config={...loadedConfig(),executionSteps:0};
+  const patch=loadedSettingsPatch(config,loadedFixture()) || {};
+  assert.equal(patch.predictionSteps,undefined);
+  assert.equal(patch.executionSteps,undefined);
+  assert.equal(patch.task,undefined);
+});
+
+test("G0.5 loaded async settings can be adopted without crossing checkpoints or models", () => {
+  const state={...loadedFixture(),model:"g05",async:{enabled:true,mode:"replan"},
+    action_chunk:{trained_prediction_steps:32,trained_execution_steps:5,prediction_steps:32,execution_steps:5}};
+  const config={...loadedConfig(),model:"g05",record:true};
+  const patch=loadedSettingsPatch(config,state);
+  assert.equal(patch.asyncEnabled,true);
+  assert.equal(patch.record,false);
+  assert.equal(patch.predictionSteps,undefined);
+  assert.equal(executionBlockReason(state,{...config,...patch}), "");
+  assert.equal(loadedSettingsPatch({...config,model:"xiaomi"},state),null);
+  assert.equal(loadedSettingsPatch({...config,path:"/another/g05"},state),null);
+});
+
+test("loaded settings never adopt another checkpoint or hardware configuration", () => {
+  assert.equal(loadedSettingsPatch({...loadedConfig(),path:"/other"},loadedFixture()),null);
+  assert.equal(loadedSettingsPatch({...loadedConfig(),robot:"piper"},loadedFixture()),null);
+  assert.equal(loadedSettingsPatch({...loadedConfig(),model:"pi05"},loadedFixture()),null);
+  assert.equal(loadedSettingsPatch(loadedConfig(),{...loadedFixture(),model_state:"loading"}),null);
+});
 
 test("changed horizons cannot execute until loaded; RTC uses the original contract", () => {
   const state = {action_chunk:{trained_prediction_steps:50, trained_execution_steps:50, prediction_steps:32, execution_steps:16}};

@@ -113,6 +113,36 @@ class FailureStateTests(unittest.TestCase):
         self.assertNotIn("prepare", commands)
         self.assertEqual(self.runtime.status()["model_state"], "empty")
 
+    def test_joint_jump_details_are_written_only_after_hold(self):
+        class JumpingPolicy(baseline.SimPolicy):
+            def call(self, request, check):
+                result = super().call(request, check)
+                if request["op"] == "predict":
+                    result["actions"][:, 1] += .21
+                return result
+
+        self.runtime.policy_factory = JumpingPolicy
+        remember = self.runtime._remember_failure
+
+        def checked_remember(message, trace, details=None):
+            self.assertEqual(self.readers["arm"].commands[-1], "hold")
+            remember(message, trace, details)
+
+        self.runtime._remember_failure = checked_remember
+        self.load()
+        self.runtime.start("continuous", self.settings, self.runtime.revision)
+        self.wait(lambda: not self.runtime.thread.is_alive())
+        failure = self.runtime.status()["last_failure"]
+        saved = json.loads(Path(failure["path"]).read_text())
+        self.assertEqual(saved["motion_violation"], failure["motion_violation"])
+        details = saved["motion_violation"]
+        self.assertEqual(details["arm_channel"], "arm")
+        self.assertEqual(details["arm_side"], "right")
+        self.assertEqual(details["violations"][0]["joint"], 2)
+        self.assertAlmostEqual(details["violations"][0]["abs_delta_rad"], .21)
+        self.assertIn("J2", failure["message"])
+        self.assertNotIn("send", self.readers["arm"].commands)
+
     def test_unexpected_process_exit_is_rejected_before_hardware_preparation(self):
         self.load()
         self.runtime.policy.is_alive = lambda: False

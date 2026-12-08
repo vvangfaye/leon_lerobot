@@ -10,9 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import yaml
-
 from inference_platform.app import checkpoint_candidates, create_platform_app, inspect_checkpoint
 from inference_platform.checkpoint_picker import DirectoryPicker
+from inference_platform.contracts import Contract
 
 
 class PlatformConfigTests(unittest.TestCase):
@@ -45,6 +45,46 @@ class PlatformConfigTests(unittest.TestCase):
         self.assertEqual((item["space"], item["arms"], item["joint_count"]), ("joint", "single", 7))
         self.assertIsNone(item["robot"])
         self.assertFalse(item["weights_present"])
+
+    def test_lingbot_binds_only_the_right_arm_with_three_live_cameras(self) -> None:
+        cameras = {
+            "observation.images.camera_top": "head",
+            "observation.images.camera_wrist_left": "left",
+            "observation.images.camera_wrist_right": "right",
+        }
+        raw = {
+            "type": "lingbot_vla_v2",
+            "action_feature_names": [*(f"right.joint{i}.pos" for i in range(1, 8)), "right.gripper.pos"],
+            "chunk_size": 50,
+            "n_action_steps": 5,
+            "input_features": {
+                "observation.state": {"shape": [8]},
+                **{key: {"type": "VISUAL", "shape": [3, 224, 224]} for key in cameras},
+            },
+            "output_features": {"action": {"shape": [8]}},
+        }
+        (self.path / "config.json").write_text(json.dumps(raw))
+        (self.path / "platform_task.json").write_text(json.dumps({"instruction": "Pack the object", "label": "Pack"}))
+        for name in ("model.safetensors", "policy_preprocessor.json", "policy_postprocessor.json"):
+            (self.path / name).touch()
+
+        item = inspect_checkpoint(self.path)
+        self.assertIsNone(item["error"])
+        self.assertEqual((item["robot"], item["arms"], item["space"]), ("nero", "single", "joint"))
+        settings = {"model": raw["type"], "robot": "nero", "arms": "single", "space": "joint"}
+        contract = Contract(str(self.path), settings)
+        self.assertEqual((contract.prediction_steps, contract.steps), (50, 5))
+        devices = [
+            {"kind": "arm", "role": "right_follower", "id": "arm"},
+            *({"kind": "camera", "role": role, "id": role} for role in cameras.values()),
+        ]
+        status = {"confirmed": True, "config": contract.config, "devices": devices}
+        self.assertEqual(contract.bind(status), ({"right": "arm"}, cameras))
+        with self.assertRaisesRegex(ValueError, "缺少模型需要的相机"):
+            contract.bind({**status, "devices": devices[:-1]})
+        devices[0]["role"] = "left_follower"
+        with self.assertRaisesRegex(ValueError, "左/右臂"):
+            contract.bind(status)
 
     def test_eef_names_identify_dual_arm_but_not_hardware_compatibility(self) -> None:
         per_arm = ["eef_x", "eef_y", "eef_z",

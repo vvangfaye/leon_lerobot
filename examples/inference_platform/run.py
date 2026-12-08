@@ -6,6 +6,7 @@ import atexit
 import signal
 
 from inference_platform.app import create_platform_app
+from inference_platform.code_policy import BODY_PROGRAM, CodeProgram
 from werkzeug.serving import WSGIRequestHandler
 
 
@@ -24,8 +25,14 @@ class PreviewRequestHandler(WSGIRequestHandler):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=7862)
+    parser.add_argument("--code-origin", action="store_true", help="Use the compiled Code Policy's NERO task origin")
     args = parser.parse_args()
-    app = create_platform_app()
+    task_start = None
+    if args.code_origin:
+        program = CodeProgram.load(BODY_PROGRAM)
+        task_start = {"robot": "nero", "right": {"joint_radians": program.start[:-1].tolist(),
+                                                 "gripper_m": float(program.start[-1])}}
+    app = create_platform_app(task_start=task_start)
     manager = app.extensions["devices"]
     engine = app.extensions["inference"]
     atexit.register(manager.close)

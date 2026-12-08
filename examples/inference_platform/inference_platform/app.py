@@ -12,8 +12,9 @@ import yaml
 from flask import Flask, Response, jsonify, render_template, request
 
 from .checkpoint_picker import DirectoryPicker
-from .contracts import checkpoint_action_names
+from .contracts import LINGBOT_MODEL, RIGHT_ARM_MODELS, SUPPORTED_MODELS, checkpoint_action_names
 from .devices import DeviceManager
+from .harness_api import register_harness_routes
 from .native_models import NATIVE_MODELS, validate_native
 from .runtime import InferenceRuntime
 
@@ -54,8 +55,8 @@ def inspect_checkpoint(directory: Path) -> dict:
     try:
         if (directory / "config.json").is_file():
             cfg = read_metadata(directory / "config.json")
-            if cfg.get("type") not in ("pi05", "fastwam", *NATIVE_MODELS):
-                raise ValueError("当前支持 π0.5、FastWAM、Xiaomi、G0.5 和 Cosmos Policy")
+            if cfg.get("type") not in SUPPORTED_MODELS:
+                raise ValueError("当前支持 π0.5、DM0.5、FastWAM、LaWAM、LingBot-VLA 2.0、Xiaomi、G0.5 和 Cosmos Policy")
             result["model"] = cfg["type"]
             shape = cfg.get("output_features", {}).get("action", {}).get("shape", [])
             if len(shape) == 1 and type(shape[0]) is int and shape[0] > 0:
@@ -70,8 +71,18 @@ def inspect_checkpoint(directory: Path) -> dict:
                     indices = {int(re.search(r"joint(\d+)", name).group(1)) for name in names if "joint" in name}
                     if indices == set(range(1, len(indices) + 1)):
                         result["joint_count"] = len(indices)
+                        if cfg["type"] in RIGHT_ARM_MODELS and len(indices) == 7 and roles == {"right"}:
+                            result["robot"] = "nero"
             result["cameras"] = [key for key in cfg.get("input_features", {}) if key.startswith("observation.images.")]
             result["weights_present"] = (directory / "model.safetensors").is_file()
+            if cfg["type"] == LINGBOT_MODEL:
+                if (result["robot"], result["arms"], result["space"]) != ("nero", "single", "joint"):
+                    raise ValueError("请选择带 NERO 单右臂配置的 LingBot 部署目录")
+                task = read_metadata(directory / "platform_task.json")
+                prompt, label = task["instruction"], task["label"]
+                if not all(isinstance(value, str) and value.strip() for value in (prompt, label)):
+                    raise ValueError("LingBot 的任务指令和名称不能为空")
+                result.update(tasks=[prompt], task_labels={prompt: label})
             if cfg["type"] in NATIVE_MODELS:
                 spec = validate_native(directory, cfg)
                 result.update(
@@ -79,6 +90,14 @@ def inspect_checkpoint(directory: Path) -> dict:
                     tasks=spec["tasks"], native_space=spec["native_space"],
                     name=f"{cfg['type']} / {directory.name}",
                 )
+                labels = spec.get("task_labels", {})
+                if not isinstance(labels, dict) or any(
+                    task not in spec["tasks"] or not isinstance(label, str) or not label.strip()
+                    for task, label in labels.items()
+                ):
+                    raise ValueError("任务名称必须与 checkpoint 中的任务指令对应")
+                if labels:
+                    result["task_labels"] = labels
             if directory.name == "pretrained_model":
                 # Include the run and checkpoint step, not five identical names.
                 if directory.parent.parent.name == "checkpoints":
@@ -138,6 +157,7 @@ def create_platform_app(
     app.extensions["devices"] = manager
     engine = runtime if runtime is not None else InferenceRuntime(manager, task_start=task_start)
     app.extensions["inference"] = engine
+    register_harness_routes(app, engine)
     picker = directory_picker if directory_picker is not None else DirectoryPicker()
 
     @app.before_request

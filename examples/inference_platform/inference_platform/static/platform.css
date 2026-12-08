@@ -47,6 +47,7 @@ label{display:block;color:#aebed1;font-size:12px;margin:12px 0 6px}
 input,select,textarea{border:1px solid #3a4c64;border-radius:6px;color:var(--text);background:var(--field);width:100%;min-width:0;padding:9px 10px}
 select{cursor:pointer;text-overflow:ellipsis}
 textarea{resize:vertical;min-height:102px;max-height:220px;line-height:1.6}
+#task-preset{margin-bottom:8px}
 input::placeholder,textarea::placeholder{color:#74849a}
 .two-fields{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .two-fields label{margin-top:0}

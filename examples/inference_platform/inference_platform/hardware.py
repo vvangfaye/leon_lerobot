@@ -277,6 +277,8 @@ class ArmReader:
             return self.motion.read()
         if operation == "send":
             return self.motion.send(value, check)
+        if operation == "code_send":
+            return self.motion.send_code(value, check)
         if operation == "manual_send":
             self.motion.read()
             return self.motion.send(value, check)
@@ -296,7 +298,7 @@ class ArmReader:
             return self.motion.move_gripper(value, check)
         if operation == "hold":
             try:
-                return self.motion.hold()
+                return self.motion.hold(preserve_gripper=value is True)
             finally:
                 self.motion = None
         raise ValueError("未知机械臂控制操作")

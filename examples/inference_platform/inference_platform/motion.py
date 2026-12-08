@@ -5,10 +5,30 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 
 from .jog import ArmJog
+
+
+class JointStepLimitError(ValueError):
+    """A rejected trajectory with JSON-safe joint-level evidence."""
+
+    def __init__(self, details: dict[str, Any], *, fastwam_entry: bool = False) -> None:
+        self.motion_details = details
+        reason = (
+            "FastWAM 首点距当前位置超过 0.50 rad，未执行本段；请核对任务起点"
+            if fastwam_entry else "动作相邻关节变化超过 0.20 rad，未执行本段"
+        )
+        side = {"left": "左臂", "right": "右臂"}.get(details["arm_side"], f"臂{details['arm_index'] + 1}")
+        changes = "；".join(
+            f"{side} J{item['joint']} Δ={item['delta_rad']:+.12f} rad"
+            f"（{item['delta_deg']:+.8f}°），{item['from_rad']:.12f}→{item['target_rad']:.12f} rad"
+            for item in details["violations"]
+        )
+        phase = "段首衔接" if details["transition"] == "segment_entry" else "段内"
+        super().__init__(f"{reason}；{phase}第 {details['action_index'] + 1} 个目标；{changes}")
 
 
 class ArmMotion(ArmJog):
@@ -156,6 +176,15 @@ class ArmMotion(ArmJog):
         self.gripper.move_gripper_m(value=float(point[-1]), force=1.0)
         self.last_target = point
 
+    def send_code(self, point: list, check: Callable) -> None:
+        """Check live tracking on the hardware owner before the next code target."""
+        check()
+        measured = np.asarray(self.read()["point"], dtype=float)
+        reference = measured if self.last_target is None else self.last_target
+        if np.max(np.abs(measured[:-1] - reference[:-1])) > math.radians(3):
+            raise ValueError("Code Policy 实测关节偏离上一控制目标超过 3°")
+        self.send(point, check)
+
     def home(self, target: list, check: Callable) -> None:
         if len(target) != self.count or any(
             not lo <= q <= hi for q, (lo, hi) in zip(target, self.limits, strict=True)
@@ -234,10 +263,10 @@ def plan(
 ) -> tuple:
     from .kinematics import solve
 
-    points = [initial.copy()]
+    points = [np.asarray(initial, dtype=np.float64).copy()]
     width = contract.count + 1 if contract.config["space"] == "joint" else 10
     warnings: list[str] = []
-    for action in contract.actions(actions):
+    for action_index, action in enumerate(np.asarray(contract.actions(actions), dtype=np.float64)):
         check()
         targets = []
         for index, target in enumerate(action.reshape(-1, width)):
@@ -246,6 +275,7 @@ def plan(
             else:
                 q = solve(contract.config["robot"], target, points[-1][index, :-1], limits[index])
                 grip = (target[-1] + 1) / 20
+            raw_q = q.copy()
             if not -0.0001 <= grip <= 0.1001:
                 clamped = float(np.clip(grip, 0, 0.1))
                 warnings.append(f"夹爪 {grip:.4f} m 越界，钳制到 {clamped:.4f} m")
@@ -264,10 +294,35 @@ def plan(
             # the check between predicted points or alter PI05's existing bound.
             entry = len(points) == 1 and getattr(contract, "model_type", "pi05") == "fastwam"
             max_delta = 0.50 if entry else 0.20
-            if np.max(np.abs(q - points[-1][index, :-1])) > max_delta:
-                if entry:
-                    raise ValueError("FastWAM 首点距当前位置超过 0.50 rad，未执行本段；请核对任务起点")
-                raise ValueError("动作相邻关节变化超过 0.20 rad，未执行本段")
+            previous = points[-1][index, :-1]
+            changes = q - previous
+            violations = np.flatnonzero(np.abs(changes) > max_delta)
+            if len(violations):
+                sides = getattr(contract, "sides", [])
+                details = {
+                    "kind": "joint_step_limit",
+                    "model": getattr(contract, "model_type", "pi05"),
+                    "arm_index": index,
+                    "arm_side": sides[index] if index < len(sides) else "",
+                    "action_index": action_index,
+                    "transition": "segment_entry" if action_index == 0 else "within_segment",
+                    "limit_rad": max_delta,
+                    "limit_deg": math.degrees(max_delta),
+                    "from_joints_rad": previous.tolist(),
+                    "raw_target_joints_rad": raw_q.tolist(),
+                    "target_joints_rad": q.tolist(),
+                    "violations": [
+                        {
+                            "joint": int(j + 1), "from_rad": float(previous[j]),
+                            "target_rad": float(q[j]), "delta_rad": float(changes[j]),
+                            "abs_delta_rad": float(abs(changes[j])),
+                            "delta_deg": math.degrees(float(changes[j])),
+                            "excess_rad": float(abs(changes[j]) - max_delta),
+                        }
+                        for j in violations
+                    ],
+                }
+                raise JointStepLimitError(details, fastwam_entry=entry)
             targets.append(np.r_[q, np.clip(grip, 0, 0.1)])
         points.append(np.asarray(targets))
     points = np.asarray(points)

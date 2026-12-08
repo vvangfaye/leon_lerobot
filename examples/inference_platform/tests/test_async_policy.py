@@ -25,16 +25,26 @@ class AsyncOptionsTests(unittest.TestCase):
         self.assertEqual(options.prediction_steps, 30)
         self.assertEqual(options.refresh_steps, 5)
 
-    def test_enabled_requires_xiaomi_and_spare_future_actions(self):
-        for model in ("pi05", "fastwam", "g05", "cosmos"):
+    def test_enabled_requires_a_supported_model_and_spare_future_actions(self):
+        for model in ("pi05", "fastwam", "cosmos"):
             contract = SimpleNamespace(model_type=model, prediction_steps=30, steps=5)
             with self.subTest(model=model), self.assertRaises(ValueError):
                 AsyncOptions.from_settings({"asyncEnabled": True}, contract)
 
-        for refresh in (0, 30, 31):
-            contract = SimpleNamespace(model_type="xiaomi", prediction_steps=30, steps=refresh)
-            with self.subTest(refresh=refresh), self.assertRaises(ValueError):
-                AsyncOptions.from_settings({"asyncEnabled": True}, contract)
+        for model, horizon in (("xiaomi", 30), ("g05", 32)):
+            for refresh in (0, horizon, horizon + 1):
+                contract = SimpleNamespace(model_type=model, prediction_steps=horizon, steps=refresh)
+                with self.subTest(model=model, refresh=refresh), self.assertRaises(ValueError):
+                    AsyncOptions.from_settings({"asyncEnabled": True}, contract)
+
+    def test_g05_prefetch_does_not_use_an_action_prefix(self):
+        contract = SimpleNamespace(model_type="g05", prediction_steps=32, steps=5)
+        options = AsyncOptions.from_settings({"asyncEnabled": True}, contract)
+        self.assertTrue(options.enabled)
+        self.assertEqual(options.mode, "replan")
+        self.assertEqual(options.max_prefix_steps, 0)
+        self.assertEqual(options.prediction_steps, 32)
+        self.assertEqual(options.refresh_steps, 5)
 
     def test_short_horizon_leaves_room_after_official_prefix(self):
         contract = SimpleNamespace(model_type="xiaomi", prediction_steps=6, steps=5)
@@ -45,9 +55,11 @@ class AsyncOptionsTests(unittest.TestCase):
         for invalid in (1, "true", None):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 AsyncOptions.from_settings({"asyncEnabled": invalid}, self.contract())
-        for flag in ("rtcEnabled", "rlEnabled", "interventionEnabled", "masterSyncEnabled", "record"):
-            with self.subTest(flag=flag), self.assertRaises(ValueError):
-                AsyncOptions.from_settings({"asyncEnabled": True, flag: True}, self.contract())
+        for model in ("xiaomi", "g05"):
+            contract = SimpleNamespace(model_type=model, prediction_steps=32, steps=5)
+            for flag in ("rtcEnabled", "rlEnabled", "interventionEnabled", "masterSyncEnabled", "record"):
+                with self.subTest(model=model, flag=flag), self.assertRaises(ValueError):
+                    AsyncOptions.from_settings({"asyncEnabled": True, flag: True}, contract)
 
 
 class AsyncBufferTests(unittest.TestCase):
@@ -268,8 +280,9 @@ class ControlledPolicy(baseline.SimPolicy):
                     raise ValueError("simulated policy closed")
             self.second_finished.set()
         check()
-        actions = np.tile(request["state"], (30, 1))
-        actions[:, 0] += np.arange(1, 31) * 0.001
+        horizon = request.get("prediction_steps", 30)
+        actions = np.tile(request["state"], (horizon, 1))
+        actions[:, 0] += np.arange(1, horizon + 1) * 0.001
         return {"actions": actions, "inference_ms": 5}
 
     def close(self):

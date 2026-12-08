@@ -17,6 +17,7 @@ from uuid import uuid4
 import numpy as np
 
 from .async_policy import AsyncOptions, run_async
+from .code_policy import ENTRY_TOLERANCE, CodeContract, CodeProgram
 from .contracts import Contract, action_chunk_settings
 from .experience import validate_experience_settings
 from .intervention import InterventionRequestedError, InterventionSession, RelativeTakeover
@@ -26,6 +27,7 @@ from .master_sync import MasterMirror, MirrorStoppedError, MirrorTracker
 from .motion import home_target, plan
 from .policy import make_policy_process
 from .recording import Recording, output_path
+from .robot_harness import HarnessOptions, HarnessSession
 from .rtc import RTCOptions, run_rtc
 
 
@@ -82,6 +84,8 @@ class InferenceRuntime:
         self.failure_history: deque[dict] = deque(maxlen=10)
         self.diagnostics_root = Path(__file__).resolve().parents[3] / "outputs/inference_diagnostics"
         self._last_policy_request: dict | None = None
+        self.harness: HarnessSession | None = None
+        self.harness_output_root: Path | None = None
 
     def status(self) -> dict:
         with self.lock:
@@ -112,6 +116,7 @@ class InferenceRuntime:
                 "intervention": self.intervention.snapshot() if self.intervention else None,
                 "last_failure": copy.deepcopy(self.last_failure),
                 "failure_history": copy.deepcopy(list(self.failure_history)),
+                "harness": self.harness.snapshot() if self.harness else None,
             }
 
     def _policy_available(self) -> bool:
@@ -120,7 +125,7 @@ class InferenceRuntime:
         alive = getattr(self.policy, "is_alive", None)
         return bool(alive()) if callable(alive) else True
 
-    def _remember_failure(self, message: str, trace: str) -> None:
+    def _remember_failure(self, message: str, trace: str, motion_violation: dict | None = None) -> None:
         """Persist only after motor hold, so diagnostics cannot delay stopping."""
         failure = {
             "time": time.time(), "job_id": self.job.id, "operation": self.job.identity,
@@ -129,6 +134,12 @@ class InferenceRuntime:
             "model_log": self.model_log,
             "async": copy.deepcopy(self.async_stats),
         }
+        if motion_violation is not None:
+            details = copy.deepcopy(motion_violation)
+            index = details.get("arm_index")
+            if type(index) is int and 0 <= index < len(self.arms):
+                details["arm_side"], details["arm_channel"] = list(self.arms.items())[index]
+            failure["motion_violation"] = details
         try:
             self.diagnostics_root.mkdir(parents=True, exist_ok=True)
             path = self.diagnostics_root / f"{self.job.id}.json"
@@ -151,6 +162,10 @@ class InferenceRuntime:
         with self.lock:
             self.last_failure = failure
             self.failure_history.append(copy.deepcopy(failure))
+        if "motion_violation" in failure:
+            logging.getLogger(__name__).error(
+                "Rejected joint motion: %s", json.dumps(failure["motion_violation"], ensure_ascii=False)
+            )
         logging.getLogger(__name__).error("Inference job %s failed: %s\n%s", self.job.id, message, trace)
 
     def _idle(self, revision: str) -> None:
@@ -174,7 +189,7 @@ class InferenceRuntime:
             self.contract = contract
             self._load_rtc_options = rtc_options
             self._load_async_options = async_options
-            self.async_stats = {"enabled": async_options.enabled, "mode": "prefix"}
+            self.async_stats = {"enabled": async_options.enabled, "mode": async_options.mode}
             self._load_task = settings.get("task", "warmup")
             self.rtc_warmup_ms = []
             self.revision, self.model_state = uuid4().hex, "loading"
@@ -257,11 +272,25 @@ class InferenceRuntime:
             settings, contract.steps, int(contract.raw.get("rtc_training_max_delay", 0))
         )
 
-    def start(self, kind: str, settings: dict, revision: str) -> None:
-        if kind not in ("single", "continuous", "home", "park"):
+    def start(self, kind: str, settings: dict, revision: str, *, program: CodeProgram | None = None) -> None:
+        if kind not in ("single", "continuous", "home", "park", "harness", "code_harness"):
             raise ValueError("未知执行模式")
+        if (kind == "code_harness") != (program is not None):
+            raise ValueError("Code Policy 缺少已编译程序")
         with self.lock:
             self._idle(revision)
+            harness_options = (
+                HarnessOptions.parse(settings.get("harness", {})) if kind in ("harness", "code_harness") else None
+            )
+            if program and (harness_options.mode != "agent" or harness_options.allow_policy_retry
+                            or settings.get("record")):
+                raise ValueError("Code Policy 仅支持分段验收模式与内置日志")
+            if program and not {"head", "right"} <= set(harness_options.required_live_roles):
+                raise ValueError("Code Policy 需要头部与右腕同时作为验收证据")
+            if harness_options and any(settings.get(key) for key in (
+                "rtcEnabled", "asyncEnabled", "interventionEnabled", "masterSyncEnabled", "rlEnabled"
+            )):
+                raise ValueError("Harness 首版请关闭 RTC、异步、主臂同步、人工干预和 RL 采集")
             with self.manager.lock:
                 self.manager._jog_idle()
                 if self.manager.jog_job and self.manager.jog_job.snapshot()["recovery"]:
@@ -273,7 +302,10 @@ class InferenceRuntime:
                 if kind != "park" and not isinstance(master_sync_enabled, bool):
                     raise ValueError("主臂同步开关无效")
                 align_master_on_home = kind == "home" and master_sync_enabled
-                if kind not in ("home", "park"):
+                if program:
+                    self.arms, self.cameras = CodeContract.bind(status)
+                    intervention_enabled = False
+                elif kind not in ("home", "park"):
                     if self.model_state != "ready" or self.policy is None:
                         raise ValueError("请先加载模型")
                     if not self._policy_available():
@@ -286,6 +318,8 @@ class InferenceRuntime:
                     async_options = AsyncOptions.from_settings(settings, self.contract)
                     if async_options != self._load_async_options:
                         raise ValueError("异步预取配置已变化，请重新加载模型")
+                    if harness_options and async_options.enabled:
+                        raise ValueError("Harness 首版需要重新加载同步推理模式")
                     rl_enabled = validate_experience_settings(settings, self.contract)
                     intervention_enabled = settings.get("interventionEnabled", False)
                     if not isinstance(intervention_enabled, bool):
@@ -311,14 +345,6 @@ class InferenceRuntime:
                         raise ValueError("预测或执行步数已变化，请重新加载模型后再执行")
                     if not isinstance(settings.get("task"), str) or not settings["task"].strip():
                         raise ValueError("请填写任务指令")
-                    if kind == "single":
-                        try:
-                            duration = float(settings.get("duration", 60.0))
-                        except (TypeError, ValueError):
-                            duration = 60.0
-                        if not 1.0 <= duration <= 600.0:
-                            raise ValueError("运行时长需在 1-600 秒之间")
-                        settings["duration"] = duration
                     self.arms, self.cameras = self.contract.bind(status)
                     if rl_enabled:
                         if self.arms != {"right": "can1"}:
@@ -384,7 +410,29 @@ class InferenceRuntime:
                 self._predicting = False
                 self._last_policy_request = None
                 self.minimum_policy_observed_at = 0.
-                self.job = SingleInferenceJob(settings["duration"]) if kind == "single" else JogJob(kind)
+                contract = CodeContract if program else self.contract
+                if harness_options and contract.config != {"robot": "nero", "arms": "single", "space": "joint"}:
+                    raise ValueError("Harness 首版仅支持 NERO 单臂关节空间")
+                if harness_options and not set(harness_options.required_live_roles) <= {
+                    contract.cameras[key] for key in self.cameras
+                }:
+                    raise ValueError("请连接 Harness 要求的实时相机；静态替代图不能用于验收")
+                if kind in ("single", "harness", "code_harness"):
+                    try:
+                        duration = float(settings.get("duration", 60.0))
+                    except (TypeError, ValueError):
+                        duration = 60.0
+                    if not 1.0 <= duration <= 600.0:
+                        raise ValueError("运行时长需在 1-600 秒之间")
+                    next_job = SingleInferenceJob(duration)
+                else:
+                    next_job = JogJob(kind)
+                next_harness = (
+                    HarnessSession(harness_options, next_job.id, settings["task"], contract.cameras,
+                                   output_root=self.harness_output_root, program=program)
+                    if harness_options else None
+                )
+                self.job, self.harness = next_job, next_harness
                 self.job.message = "单集由服务器按时长执行…" if kind == "single" else "等待页面确认执行请求…"
                 self.manager.motion_job = self.job
                 self.revision = uuid4().hex
@@ -395,7 +443,7 @@ class InferenceRuntime:
                 self.active_chunk_id, self.active_chunk_commands = None, []
                 self.recorder, self.record_path = None, ""
                 self.rtc_stats = {"enabled": False}
-                self.async_stats = {"enabled": self._load_async_options.enabled, "mode": "prefix"}
+                self.async_stats = {"enabled": self._load_async_options.enabled, "mode": self._load_async_options.mode}
                 self.message = "等待页面确认执行请求…"
                 self.thread = threading.Thread(
                     target=self._run,
@@ -430,7 +478,9 @@ class InferenceRuntime:
             job.progress(
                 "单集到时，正在保持机械臂…" if reason == "deadline" else "已请求停止，正在保持机械臂…"
             )
-            pending = [worker.command("hold", None, guard) for worker in workers.values()]
+            preserve_grip = bool(self.harness and self.harness.program)
+            pending = [worker.command("hold", preserve_grip if preserve_grip else None, guard)
+                       for worker in workers.values()]
             if self.intervention and self.intervention.master_sync and self.intervention.leader_touched:
                 pending.append(self.manager.workers[self.intervention.leader].command("leader_hold", None, guard))
             deadline = time.monotonic() + 3
@@ -570,13 +620,15 @@ class InferenceRuntime:
             _, rgb, stamp, _ = self.manager.workers[identity].capture_with_provenance()
             images[key], camera_timestamps[key] = rgb, stamp
         camera_sources = {key: {"kind": "live", "device": identity} for key, identity in self.cameras.items()}
-        if self.contract is not None:
-            fixed = self.contract.camera_fallbacks.fill(images)
+        code_mode = bool(self.harness and self.harness.program)
+        contract = CodeContract if code_mode else self.contract
+        if not code_mode and contract is not None:
+            fixed = contract.camera_fallbacks.fill(images)
             camera_sources.update(copy.deepcopy(fixed))
             # A still image has no live acquisition timestamp.
             camera_timestamps.update(dict.fromkeys(fixed))
         return {
-            "state": self.contract.state(samples, self.arms),
+            "state": contract.state(samples, self.arms),
             "images": images,
             "captured": captured,
             "camera_timestamps": camera_timestamps,
@@ -598,7 +650,8 @@ class InferenceRuntime:
             identity: {"joint_radians": point[:-1].tolist(), "gripper_m": float(point[-1])}
             for identity, point in zip(self.arms.values(), points, strict=True)
         }
-        action = self.contract.state(samples, self.arms)
+        contract = CodeContract if source == "code" else self.contract
+        action = contract.state(samples, self.arms)
         with self.lock:
             self.last_action, self.commanded = action, True
             self.command_sequence += 1
@@ -804,12 +857,13 @@ class InferenceRuntime:
         if aligned:
             self._start_master_sync(*aligned)
 
-    def _wait_target(self, targets: np.ndarray, timeout: float, stream: bool = False, gripper: bool = False) -> None:
+    def _wait_target(self, targets: np.ndarray, timeout: float, stream: bool = False, gripper: bool = False,
+                     *, send_operation: str = "send") -> None:
         deadline, stable, previous, stamps = time.monotonic() + timeout, 0, None, None
         while time.monotonic() < deadline:
             self._check()
             if stream:
-                self._commands("send", dict(zip(self.arms, targets.tolist(), strict=True)))
+                self._commands(send_operation, dict(zip(self.arms, targets.tolist(), strict=True)))
             values = self._commands("read")
             points = np.asarray([value["point"] for value in values.values()])
             current = [value["stamp"] for value in values.values()]
@@ -827,8 +881,9 @@ class InferenceRuntime:
             self.job.cancel.wait(0.025)
         raise ValueError("目标位置到位超时，已中止")
 
-    def _execute(self, points: np.ndarray, durations: np.ndarray) -> None:
+    def _execute(self, points: np.ndarray, durations: np.ndarray, *, source: str = "policy") -> None:
         bounds = np.r_[0, np.cumsum(durations)]
+        send_operation = "code_send" if source == "code" else "send"
         previous = time.monotonic()
         elapsed = 0.
         while True:
@@ -848,8 +903,8 @@ class InferenceRuntime:
             index = min(int(np.searchsorted(bounds, elapsed, side="right") - 1), len(durations) - 1)
             alpha = (elapsed - bounds[index]) / durations[index]
             target = points[index] + alpha * (points[index + 1] - points[index])
-            self._commands("send", dict(zip(self.arms, target.tolist(), strict=True)))
-            self._set_command(target, **({"sync_speed_scale": scale} if self.master_sync else {}))
+            self._commands(send_operation, dict(zip(self.arms, target.tolist(), strict=True)))
+            self._set_command(target, source=source, **({"sync_speed_scale": scale} if self.master_sync else {}))
             previous = now
             if elapsed >= bounds[-1]:
                 break
@@ -924,9 +979,16 @@ class InferenceRuntime:
         clamped: list[str] = []
         phase, message = "done", "执行完成，机械臂保持当前位置"
         failure_trace, failure_reason = "", ""
+        motion_violation = None
         try:
             self.job.wait_for_browser()
             self._check()
+            if kind == "code_harness":
+                origin = self.harness.program.start
+                measured = self._capture()["state"]
+                if (np.max(np.abs(measured[:-1] - origin[:-1])) > ENTRY_TOLERANCE
+                        or abs(measured[-1] - origin[-1]) > .005):
+                    raise ValueError("右臂未在此 Code Policy 的示教起点，请先现场对照起点")
             self.job.progress("正在核对机械臂状态与限位…")
             attempted = True  # prepare can partially enable before raising.
             returning = kind in ("home", "park")
@@ -968,6 +1030,9 @@ class InferenceRuntime:
                     message = "从臂已回到任务起点，右主臂已对齐；两臂保持使能，未启动策略"
                 else:
                     message = f"从臂已回到{destination}，保持使能；主臂未动作"
+            elif kind == "code_harness":
+                self.harness.program.validate_device(limits[0])
+                message = self.harness.run(self, settings, limits, clamped)
             else:
                 predicting = True
                 self.policy.call({"op": "reset"}, self._check_policy)
@@ -988,7 +1053,9 @@ class InferenceRuntime:
                     self._start_master_sync(*aligned)
                 rtc_options = self._rtc_options(settings, self.contract)
                 async_options = AsyncOptions.from_settings(settings, self.contract)
-                if async_options.enabled:
+                if self.harness:
+                    message = self.harness.run(self, settings, limits, clamped)
+                elif async_options.enabled:
                     clamped.extend(run_async(self, kind, settings, limits, async_options))
                     message = f"异步测试完成，共更新 {self.chunks} 段，机械臂保持当前位置"
                 elif rtc_options.enabled:
@@ -1001,9 +1068,7 @@ class InferenceRuntime:
                         except InterventionRequestedError:
                             self._run_human(limits)
                             continue
-                        if kind == "single" and time.monotonic() - self.started >= settings.get(
-                            "duration", 60.0
-                        ):
+                        if kind == "single" and time.monotonic() - self.started >= self.job.duration:
                             message = f"单集测试完成，共执行 {self.chunks} 段，机械臂保持当前位置"
                             break
         except SingleDeadlineReached as exc:
@@ -1013,6 +1078,7 @@ class InferenceRuntime:
         except Exception as exc:
             phase, message = "error", str(exc)
             failure_reason, failure_trace = str(exc), traceback.format_exc()
+            motion_violation = getattr(exc, "motion_details", None)
         finally:
             # Invalidate every queued control RPC before adding stop commands.
             # A late owner-thread wakeup must never replay a timed-out action.
@@ -1036,7 +1102,8 @@ class InferenceRuntime:
             if attempted:
                 self.job.progress("正在确认机械臂停稳…")
                 try:
-                    self._commands("hold", stopping=True)
+                    preserve = dict.fromkeys(self.arms, True) if kind == "code_harness" else None
+                    self._commands("hold", preserve, stopping=True)
                 except Exception as exc:
                     recovery = True
                     phase, message = "error", f"{message}；停止未确认：{exc}；请现场检查后重启平台"
@@ -1076,6 +1143,7 @@ class InferenceRuntime:
                 except Exception as exc:
                     if not failure_trace:
                         failure_reason, failure_trace = str(exc), traceback.format_exc()
+                        motion_violation = getattr(exc, "motion_details", None)
                     if not self._policy_available():
                         if self.policy:
                             self.policy.close()
@@ -1115,6 +1183,13 @@ class InferenceRuntime:
                 message += "；模型进程已退出，请重新加载"
             with self.lock:
                 self.commanded = False
+            if self.harness:
+                try:
+                    self.harness.finish(phase, message)
+                    if self.recorder:
+                        self.recorder.manifest["harness"] = self.harness.snapshot()
+                except Exception as exc:
+                    phase, message = "error", f"{message}；Harness 日志保存失败：{exc}"
             if self.recorder:
                 self.recorder.manifest["rtc"] = dict(self.rtc_stats)
                 self.job.progress("机械臂已停止，正在保存本次视频与数据…")
@@ -1130,7 +1205,7 @@ class InferenceRuntime:
                 self.job.finish(phase, message, recovery)
                 self.revision = uuid4().hex
             if phase == "error" or failure_reason:
-                self._remember_failure(failure_reason or message, failure_trace)
+                self._remember_failure(failure_reason or message, failure_trace, motion_violation)
             self._last_policy_request = None
 
     def close(self) -> None:

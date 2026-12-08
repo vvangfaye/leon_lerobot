@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>筋膜枪 Agent Harness</title>
+  <link rel="stylesheet" href="/static/harness.css">
+  <script src="/static/harness.js" defer></script>
+</head>
+<body>
+  <header><div><h1>筋膜枪 Agent Harness</h1><p>按阶段执行与验收</p></div><a href="/">设备设置 ↗</a></header>
+  <main>
+    <section>
+      <h2>运行设置</h2>
+      <p id="model">正在读取模型状态…</p>
+      <label>动作来源<select id="executor"><option value="code">Code Policy · Python 轨迹</option><option value="vla">已加载的 VLA</option></select></label>
+      <label>任务<select id="task"></select></label>
+      <label>模式<select id="mode"><option value="agent">Agent 闭环：等待决策再执行</option><option value="shadow">旁路观察：原策略持续执行</option></select></label>
+      <label>本次总时长上限（秒）<input id="duration" type="number" min="1" max="600" value="300"></label>
+      <label class="check"><input id="record" type="checkbox">保存完整 LeRobot 视频与轨迹</label>
+      <p id="setup">请先确认设备用途和对应的任务起点。</p>
+      <div class="buttons"><button id="start">启动本次任务</button><button id="stop" class="stop">停止并保持</button></div>
+      <p id="error" role="alert"></p>
+    </section>
+    <section>
+      <h2>执行状态</h2><p id="state">尚未运行</p><p id="reason"></p><p id="budget"></p>
+      <p>Agent 模式由活跃的 Codex 会话或 Agent runner 驱动。没有决策时保持暂停；超时结束不计成功。</p>
+      <div id="frames"></div>
+    </section>
+    <section>
+      <h2>决策调试</h2><p>CLI / MCP 可直接提交；也可在此粘贴当前观测对应的完整 JSON。连续多次观察确认后才会记为完成。</p>
+      <button id="template">生成当前决策模板</button>
+      <textarea id="decision" spellcheck="false" aria-label="决策 JSON"></textarea>
+      <button id="submit">提交当前决策</button>
+      <pre id="result"></pre>
+    </section>
+  </main>
+</body>
+</html>

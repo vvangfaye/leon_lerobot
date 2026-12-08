@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "checkpoint": "outputs/model_comparison/deployments/xiaomi_five_parts_43780_20261202",
+  "references": "outputs/robot_harness/references/manifest.json",
+  "tasks": {
+    "body": "Pick up the massage gun body, orient it correctly, and place it into its matching slot in the packaging tray. Gently press it down until fully seated, then release it and withdraw the gripper.",
+    "ball": "Pick up the ball-shaped massage head, seat it in the matching round recess, then release and retract.",
+    "flat": "Pick up the flat disc-shaped massage head, orient it to fit its slot in the packaging tray, seat it fully, then release and retract.",
+    "fork": "Pick up the U-shaped fork massage head, orient it to fit its slot in the packaging tray, seat it fully, then release and retract.",
+    "bullet": "Pick up the narrow bullet-shaped massage head, orient it to fit its slot in the packaging tray, seat it fully, then release and retract."
+  },
+  "defaults": {
+    "mode": "agent",
+    "duration": 180,
+    "chunks_per_step": 5,
+    "max_policy_chunks": 150,
+    "decision_timeout_s": 60,
+    "success_confirmations": 2,
+    "allow_policy_retry": false,
+    "max_retries": 1
+  }
+}

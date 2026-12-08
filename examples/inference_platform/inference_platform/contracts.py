@@ -15,17 +15,26 @@ from .native_models import NATIVE_MODELS, validate_native
 CAMERAS = {
     "head": "head",
     "base_0_rgb": "head",
+    "camera_top": "head",
     "left": "left",
     "left_wrist_0_rgb": "left",
+    "camera_wrist_left": "left",
     "right": "right",
     "right_wrist_0_rgb": "right",
+    "camera_wrist_right": "right",
 }
 EEF_NAMES = ["eef_x", "eef_y", "eef_z", *[f"rot6d_col{c}_{a}" for c in (0, 1) for a in "xyz"], "gripper"]
+LINGBOT_MODEL = "lingbot_vla_v2"
+RIGHT_ARM_MODELS = {"dm05": "DM0.5", "lawam": "LaWAM", LINGBOT_MODEL: "LingBot-VLA 2.0"}
+SUPPORTED_MODELS = ("pi05", "fastwam", *RIGHT_ARM_MODELS, *NATIVE_MODELS)
+ADJUSTABLE_CHUNK_MODELS = ("pi05", *RIGHT_ARM_MODELS, *NATIVE_MODELS)
 
 
 def action_chunk_settings(raw: dict, settings: dict) -> dict[str, int]:
     """Keep the checkpoint's training horizon separate from receding-horizon playback."""
-    trained_prediction = raw.get("action_horizon") if raw.get("type") == "fastwam" else raw.get("chunk_size", 50)
+    trained_prediction = (
+        raw.get("action_horizon") if raw.get("type") in ("fastwam", "lawam") else raw.get("chunk_size", 50)
+    )
     trained_execution = raw.get("n_action_steps", 50)
     if (
         type(trained_prediction) is not int or type(trained_execution) is not int
@@ -34,7 +43,7 @@ def action_chunk_settings(raw: dict, settings: dict) -> dict[str, int]:
         raise ValueError("动作段长度必须为 1–100")
     prediction, execution = trained_prediction, trained_execution
     # RTC keeps its existing asynchronous queue and scheduling contract.
-    if raw.get("type") in ("pi05", *NATIVE_MODELS) and not settings.get("rtcEnabled", False):
+    if raw.get("type") in ADJUSTABLE_CHUNK_MODELS and not settings.get("rtcEnabled", False):
         prediction = settings.get("predictionSteps", 0)
         execution = settings.get("executionSteps", 0)
         if type(prediction) is not int or type(execution) is not int:
@@ -77,8 +86,8 @@ class Contract:
         self.path = Path(path).expanduser().resolve()
         self.config = {key: config[key] for key in ("robot", "arms", "space")}
         self.model_type = config.get("model", "pi05")
-        if self.model_type not in ("pi05", "fastwam", *NATIVE_MODELS):
-            raise ValueError("本平台支持 π0.5、FastWAM、Xiaomi、G0.5 和 Cosmos Policy")
+        if self.model_type not in SUPPORTED_MODELS:
+            raise ValueError("本平台支持 π0.5、DM0.5、FastWAM、LaWAM、LingBot-VLA 2.0、Xiaomi、G0.5 和 Cosmos Policy")
         self.raw = json.loads((self.path / "config.json").read_text())
         if self.raw.get("type") != self.model_type:
             raise ValueError("checkpoint 与所选模型类型不一致")
@@ -121,6 +130,12 @@ class Contract:
                 raise ValueError("FastWAM 当前仅支持单帧观测与物理单位动作，不支持动作开关转换")
             if self.raw.get("action_dim") != self.dim or self.raw.get("proprio_dim") != self.dim:
                 raise ValueError("FastWAM 动作与本体状态维数不一致")
+        if self.model_type in RIGHT_ARM_MODELS and (
+            self.config != {"robot": "nero", "arms": "single", "space": "joint"}
+            or self.sides != ["right"] or self.raw.get("n_obs_steps", 1) != 1
+        ):
+            label = RIGHT_ARM_MODELS[self.model_type]
+            raise ValueError(f"此平台的 {label} 部署要求显式右臂动作名称和 NERO 单臂关节空间")
         self.cameras = {}
         for key, feature in self.raw["input_features"].items():
             if key == "observation.state":
@@ -136,6 +151,10 @@ class Contract:
         if not self.cameras:
             raise ValueError("checkpoint 缺少相机输入")
         self.camera_fallbacks = CameraFallbacks(self.path, self.raw.get("camera_fallbacks", {}), self.cameras)
+        if self.model_type == LINGBOT_MODEL and (
+            set(self.cameras.values()) != {"head", "left", "right"} or self.camera_fallbacks.roles
+        ):
+            raise ValueError("LingBot-VLA 2.0 需要三路实时 RGB 相机")
         required = () if self.native_deployment else ("model.safetensors", "policy_preprocessor.json", "policy_postprocessor.json")
         for name in required:
             if not (self.path / name).is_file():
@@ -145,7 +164,7 @@ class Contract:
         self.prediction_steps = self.action_chunk["prediction_steps"]
 
     def prediction_options(self) -> dict[str, int]:
-        return {"prediction_steps": self.prediction_steps} if self.model_type in ("pi05", *NATIVE_MODELS) else {}
+        return {"prediction_steps": self.prediction_steps} if self.model_type in ADJUSTABLE_CHUNK_MODELS else {}
 
     def bind(self, status: dict) -> tuple[dict, dict]:
         if not status["confirmed"] or status["config"] != self.config:
@@ -183,7 +202,9 @@ class Contract:
                 from .kinematics import eef
 
                 result.extend(eef(self.config["robot"], q, g))
-        return np.asarray(result, dtype=np.float32)
+        # Xiaomi's EEF predictions are converted back to physical joints using
+        # this measured seed. Only its model observation may be rounded to fp32.
+        return np.asarray(result, dtype=np.float64 if self.model_type == "xiaomi" else np.float32)
 
     def actions(self, actions: np.ndarray) -> np.ndarray:
         result = np.asarray(actions, dtype=float)

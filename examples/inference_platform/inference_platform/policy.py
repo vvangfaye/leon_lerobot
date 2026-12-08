@@ -6,18 +6,23 @@ import contextlib
 import json
 import multiprocessing as mp
 import os
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from .contracts import action_chunk_settings
+from .contracts import LINGBOT_MODEL, action_chunk_settings
 from .native_models import NATIVE_MODELS, native_policy
 
 
 def make_policy_process(path: str) -> object:
     model = json.loads((Path(path) / "config.json").read_text()).get("type")
+    if model == LINGBOT_MODEL:
+        return LingBotPolicyProcess(path)
     return native_policy(path) if model in NATIVE_MODELS else PolicyProcess(path)
 
 
@@ -28,6 +33,7 @@ def policy_worker(pipe: Any, path: str) -> None:
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     try:
+        import draccus
         import numpy as np
         import torch
 
@@ -52,13 +58,28 @@ def policy_worker(pipe: Any, path: str) -> None:
         recap_metadata = load_recap_metadata(path)
         if recap_metadata is not None and model_type != "pi05":
             raise ValueError("RECAP requires a PI05 checkpoint")
+        policy_kwargs = {}
+        pre_overrides = {}
         if model_type == "pi05":
             from lerobot.policies.pi05.configuration_pi05 import PI05Config
             from lerobot.policies.pi05.modeling_pi05 import PI05Policy
 
             policy_class = PI05Policy
-            cfg = PI05Config.from_pretrained(path, local_files_only=True)
+            # The platform validates camera fallbacks separately from the model schema.
+            model_config = {key: value for key, value in saved_config.items() if key not in ("type", "camera_fallbacks")}
+            cfg = draccus.decode(PI05Config, model_config)
             cfg.compile_model, cfg.gradient_checkpointing = False, False
+        elif model_type == "dm05":
+            from lerobot.policies.dm05.configuration_dm05 import DM05Config
+            from lerobot.policies.dm05.modeling_dm05 import DM05Policy
+
+            policy_class = DM05Policy
+            cfg = DM05Config.from_pretrained(path, local_files_only=True)
+            cfg.compile_model = cfg.vlm_gradient_checkpointing = cfg.ae_gradient_checkpointing = False
+            processor_dir = Path(path) / "dm05_processor"
+            if not (processor_dir / "processor_config.json").is_file():
+                raise ValueError("DM0.5 checkpoint 缺少随附的 Gemma 处理器")
+            pre_overrides["dm05_tokenizer_processor"] = {"processor_name_or_path": str(processor_dir)}
         elif model_type == "fastwam":
             from lerobot.policies.fastwam.configuration_fastwam import FastWAMConfig
             from lerobot.policies.fastwam.modeling_fastwam import FastWAMPolicy
@@ -66,23 +87,39 @@ def policy_worker(pipe: Any, path: str) -> None:
             policy_class = FastWAMPolicy
             cfg = FastWAMConfig.from_pretrained(path, local_files_only=True)
             cfg.compile_action_infer, cfg.use_gradient_checkpointing = False, False
+        elif model_type == "lawam":
+            from lerobot.policies.lawam.configuration_lawam import LaWAMConfig
+            from lerobot.policies.lawam.modeling_lawam import LaWAMPolicy
+
+            policy_class = LaWAMPolicy
+            model_config = {
+                key: value for key, value in saved_config.items()
+                if key not in ("type", "camera_fallbacks", "action_feature_names")
+            }
+            cfg = draccus.decode(LaWAMConfig, model_config)
+            vlm_config_dir = Path(path) / "base_vlm"
+            if not (vlm_config_dir / "config.json").is_file():
+                raise ValueError("LaWAM checkpoint 缺少随附的 base_vlm 配置和处理器")
+            policy_kwargs["vlm_config_dir"] = str(vlm_config_dir)
+            pre_overrides["lawam_qwen_inputs"] = {"model_id": str(vlm_config_dir)}
         else:
             raise ValueError(f"Unsupported policy: {model_type}")
-        cfg.device = device
+        # Keep DM0.5's full-precision weights in host memory while loading so
+        # CUDA only holds the initialized policy, not a second copy of the file.
+        cfg.device = "cpu" if model_type == "dm05" else device
         cfg.pretrained_path = path
         # PI05's conversion loader catches weight errors and can return random
         # weights. Native saved checkpoints must use the strict base loader.
-        policy = PreTrainedPolicy.from_pretrained.__func__(
-            policy_class,
-            path,
-            config=cfg,
-            local_files_only=True,
-            strict=True,
-        ).eval()
+        if model_type == "dm05":
+            policy = policy_class.from_pretrained(path, config=cfg, local_files_only=True, strict=True).to(device).eval()
+        else:
+            policy = PreTrainedPolicy.from_pretrained.__func__(
+                policy_class, path, config=cfg, local_files_only=True, strict=True, **policy_kwargs,
+            ).eval()
         pre, post = make_pre_post_processors(
             cfg,
             pretrained_path=path,
-            preprocessor_overrides={"device_processor": {"device": device}},
+            preprocessor_overrides={**pre_overrides, "device_processor": {"device": device}},
         )
         normalizer = next((s for s in pre.steps if isinstance(s, NormalizerProcessorStep)), None)
         relative = next(
@@ -100,10 +137,11 @@ def policy_worker(pipe: Any, path: str) -> None:
                 post.reset()
                 pipe.send({"ok": True})
                 continue
-            if model_type == "pi05":
+            if model_type in ("pi05", "dm05", "lawam"):
                 chunk = action_chunk_settings(saved_config, {
                     "predictionSteps": request.get("prediction_steps", 0),
                 })
+            if model_type == "pi05":
                 # Sequence length is dynamic; weights and saved config stay unchanged.
                 cfg.chunk_size = chunk["prediction_steps"]
             obs = {
@@ -116,7 +154,8 @@ def policy_worker(pipe: Any, path: str) -> None:
             if options and recap_metadata is not None:
                 raise ValueError("RECAP 首版请关闭 RTC")
             if options and model_type != "pi05":
-                raise ValueError("FastWAM 尚未接入 RTC，请关闭 RTC 后运行")
+                label = {"dm05": "DM0.5", "lawam": "LaWAM", "fastwam": "FastWAM"}[model_type]
+                raise ValueError(f"{label} 尚未接入 RTC，请关闭 RTC 后运行")
             if options != active_rtc:
                 cfg.rtc_config = RTCConfig(**options) if options else None
                 policy.init_rtc_processor()
@@ -149,8 +188,13 @@ def policy_worker(pipe: Any, path: str) -> None:
                     kwargs = {"prev_chunk_left_over": prefix,
                               "inference_delay": int(request.get("inference_delay", 0)),
                               "execution_horizon": options["execution_horizon"]}
-                actions = policy.predict_action_chunk(batch, **kwargs)
-                if model_type != "pi05" or options:
+                # DM0.5 was trained with BF16 autocast and has mixed-precision
+                # VLM and action-expert parameters in its final checkpoint.
+                with torch.autocast(device, dtype=torch.bfloat16, enabled=model_type == "dm05" and device == "cuda"):
+                    actions = policy.predict_action_chunk(batch, **kwargs)
+                if model_type in ("dm05", "lawam"):
+                    actions = actions[:, :chunk["prediction_steps"]]
+                elif model_type != "pi05" or options:
                     actions = actions[:, : cfg.n_action_steps]
                 # Run the saved postprocessor over the full chunk, including its
                 # shared relative-action anchor, before returning physical units.
@@ -192,13 +236,17 @@ class PolicyProcess:
                 if not result.get("ok"):
                     raise ValueError(result.get("error", "模型进程异常"))
                 return result
-            if not self.process.is_alive():
-                raise ValueError(f"模型进程退出（{self.process.exitcode}），请重新加载")
+            if not self.is_alive():
+                raise ValueError(f"模型进程退出（{self.exitcode}），请重新加载")
             if time.monotonic() >= deadline:
                 raise ValueError("模型操作超时，请重新加载")
 
     def load(self, check: Callable) -> dict:
         return self.receive(check, 300)
+
+    @property
+    def exitcode(self) -> int | None:
+        return self.process.exitcode
 
     def is_alive(self) -> bool:
         return self.process.is_alive()
@@ -217,3 +265,59 @@ class PolicyProcess:
             self.process.kill()
             self.process.join(1)
         self.pipe.close()
+
+
+class LingBotPolicyProcess(PolicyProcess):
+    """Run the pinned LingBot build in a clean interpreter over the same policy pipe."""
+
+    def __init__(self, path: str) -> None:
+        root = Path(__file__).resolve().parents[3] / "outputs/model_comparison"
+        training = root / "next_models_nero_20261124"
+        runtime = root / "lingbot_vla_v2_eta_50000_20261127"
+        source = training / "upstream/lerobot-v070/src"
+        settings = runtime / "server.json"
+        if not all(entry.exists() for entry in (source / "lerobot", settings, runtime / "serve_lingbot.py")):
+            raise ValueError("缺少 LingBot-VLA 2.0 的本机训练源码或部署配置")
+        env = dict(os.environ)
+        env.update(
+            PYTHONPATH=os.pathsep.join(
+                map(str, (runtime, runtime / "runtime", training / "runtime/lerobot", source))
+            ),
+            HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", TOKENIZERS_PARALLELISM="false", OMP_NUM_THREADS="4",
+        )
+        session = runtime / "platform_sessions" / uuid4().hex
+        session.mkdir(mode=0o700, parents=True)
+        self.log_path = session / "worker.log"
+        self.call_lock = threading.Lock()
+        self.pipe, child = mp.get_context("spawn").Pipe()
+        try:
+            with self.log_path.open("wb") as log:
+                self.process = subprocess.Popen(
+                    [sys.executable, "-u", str(Path(__file__).with_name("lingbot_worker.py")),
+                     str(child.fileno()), path, str(settings)],
+                    pass_fds=(child.fileno(),), env=env, stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=subprocess.STDOUT,
+                )
+        except BaseException:
+            self.pipe.close()
+            raise
+        finally:
+            child.close()
+
+    @property
+    def exitcode(self) -> int | None:
+        return self.process.poll()
+
+    def is_alive(self) -> bool:
+        return self.exitcode is None
+
+    def close(self) -> None:
+        try:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=2)
+        finally:
+            self.pipe.close()

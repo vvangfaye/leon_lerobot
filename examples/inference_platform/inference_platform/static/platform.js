@@ -1,5 +1,33 @@
 "use strict";
 
+// Match the execution settings of an existing native async model without loading it
+// again, selecting a different checkpoint, or touching device connections.
+function loadedSettingsPatch(config, state) {
+  if (state.model_state !== "ready" || !["xiaomi", "g05"].includes(state.model) || config.model !== state.model
+    || config.path !== state.checkpoint
+    || !["robot", "arms", "space"].every(key => config[key] === state.config?.[key])) return null;
+  const chunk = state.action_chunk;
+  if (!chunk) return null;
+  const patch = {};
+  const asynchronous = Boolean(state.async?.enabled);
+  if (Boolean(config.asyncEnabled) !== asynchronous) patch.asyncEnabled = asynchronous;
+  const prediction = config.predictionSteps || chunk.trained_prediction_steps;
+  const execution = config.executionSteps || Math.min(chunk.trained_execution_steps, prediction);
+  if (prediction !== chunk.prediction_steps) patch.predictionSteps = chunk.prediction_steps;
+  if (execution !== chunk.execution_steps) patch.executionSteps = chunk.execution_steps;
+  if (config.rtcEnabled) patch.rtcEnabled = false;
+  if (asynchronous) {
+    for (const key of ["record", "rlEnabled", "interventionEnabled", "masterSyncEnabled"]) {
+      if (config[key]) patch[key] = false;
+    }
+  }
+  return patch;
+}
+
+if (typeof module === "object" && module.exports) {
+  module.exports = {loadedSettingsPatch};
+} else
+
 (() => {
   const $ = (id) => document.getElementById(id);
   if (!document.querySelector('meta[name="checkpoint-ui-version"][content="2"]')) {
@@ -26,6 +54,7 @@
   let selectionBusy = false;
   let selectionMessage = "";
   let selectionError = false;
+  let settingsEdited = false;
 
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey) || "null");
@@ -42,7 +71,7 @@
     storageError = "浏览器配置不可用，本次可继续选择。";
   }
   for (const [key, values] of Object.entries({
-    robot: ["nero", "piper"], arms: ["single", "dual"], space: ["joint", "eef"], model: ["pi05", "fastwam", "xiaomi", "g05", "cosmos"],
+    robot: ["nero", "piper"], arms: ["single", "dual"], space: ["joint", "eef"], model: ["pi05", "dm05", "fastwam", "xiaomi", "g05", "cosmos", "lawam", "lingbot_vla_v2"],
     checkpointSource: ["outputs", "manual"],
   })) {
     if (!values.includes(config[key])) config[key] = defaults[key];
@@ -50,7 +79,7 @@
   if (config.model !== "pi05") { config.rtcEnabled = false; config.rlEnabled = false; config.interventionEnabled = false; }
   if (config.rlEnabled) { config.record = true; config.rtcEnabled = false; }
   if (config.interventionEnabled) { config.rlEnabled = true; config.record = true; config.rtcEnabled = false; }
-  if (config.model !== "xiaomi" || config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled) config.asyncEnabled = false;
+  if (!["xiaomi", "g05"].includes(config.model) || config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled) config.asyncEnabled = false;
   const names = {nero: "NERO", piper: "Piper", single: "单臂", dual: "双臂", joint: "关节空间", eef: "EEF"};
   const option = (text, value) => new Option(text, value);
 
@@ -73,15 +102,48 @@
     select.disabled = selectionBusy || scanning || !available.length;
   }
 
+  function renderTaskPresets(item) {
+    const select = $("task-preset");
+    if (!select) return;
+    const task = $("task");
+    const tasks = item?.error || !Array.isArray(item?.tasks) ? [] : item.tasks;
+    select.hidden = tasks.length < (item?.model === "lingbot_vla_v2" ? 1 : 2);
+    task.readOnly = !select.hidden;
+    if (!select.hidden) {
+      select.replaceChildren(...tasks.map(prompt => option(item.task_labels?.[prompt] || prompt, prompt)));
+      if (!tasks.includes(config.task)) {
+        config.task = tasks[0];
+        dirty = true;
+      }
+      select.value = task.value = config.task;
+    }
+  }
+
   window.platformSettings = () => ({...config, path: config.checkpointSource === "manual" ? config.customPath : config.checkpoint});
+  window.platformSyncLoadedSettings = (state, force = false) => {
+    if (settingsEdited && !force) return "";
+    const patch = loadedSettingsPatch(window.platformSettings(), state);
+    if (!patch || !Object.keys(patch).length) return "";
+    Object.assign(config, patch);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(config));
+      dirty = false;
+    } catch (_) {
+      storageError = "浏览器配置无法保存；本页已对齐已加载模型。";
+    }
+    syncInputs();
+    return `已对齐已加载模型：${state.async?.enabled ? "异步" : "同步"}模式，预测 ${state.action_chunk.prediction_steps} 步，${state.async?.enabled ? "刷新间隔" : "执行"} ${state.action_chunk.execution_steps} 步。`;
+  };
 
   function render() {
     $("rtc-enabled").disabled = config.model !== "pi05" || config.rlEnabled;
-    $("async-enabled").disabled = config.model !== "xiaomi" || config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled;
-    $("async-note").textContent = config.model !== "xiaomi"
-      ? "异步预取当前支持 Xiaomi-Robotics-1。"
+    $("async-enabled").disabled = !["xiaomi", "g05"].includes(config.model) || config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled;
+    $("async-note").textContent = !["xiaomi", "g05"].includes(config.model)
+      ? "异步预取当前支持 Xiaomi-Robotics-1 和 G0.5。"
       : config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled
       ? "请先关闭运行数据保存、RTC、RL 采集、人工接管和主臂同步，再开启异步预取。"
+      : config.model === "g05"
+      ? "执行当前轨迹时提前预测，保留当前目标，检查后平滑衔接新轨迹；保留限速与停止保护。异步模式暂不保存运行数据。"
       : "执行当前轨迹时提前预测，已排队动作用于衔接；保留限速与停止保护。异步模式暂不保存运行数据。";
     $("rl-enabled").disabled = config.model !== "pi05";
     $("record").disabled = config.rlEnabled || config.asyncEnabled;
@@ -95,7 +157,7 @@
       ? "此设置用于 π0.5 逐段推理；当前模式使用模型默认长度和原有调度。"
       : "0 使用模型默认值。执行前若干步后重新读取图像并预测；修改后需重新加载。原生模型保持完整预测，再选取前段。";
     $("rtc-note").textContent = config.model !== "pi05"
-      ? config.model === "xiaomi" ? "Xiaomi 可使用上方的异步预取；此 RTC 开关仅用于 π0.5。" : "当前模型使用逐段闭环预测；RTC 暂不支持。"
+      ? ["xiaomi", "g05"].includes(config.model) ? "当前模型可使用上方的异步预取；此 RTC 开关仅用于 π0.5。" : "当前模型使用逐段闭环预测；RTC 暂不支持。"
       : "边执行边预测，以未执行动作衔接下一段，减少段间停顿。关闭后使用原逐段模式。";
     const summary = `${names[config.robot]} · ${names[config.arms]} · ${names[config.space]}`;
     $("scope-summary").textContent = summary;
@@ -136,6 +198,7 @@
     $("dataset-name").placeholder = `${config.robot}/inference_pick01`;
     conflicts = [];
     const item = manual ? manualCheckpoint : checkpoints.find((entry) => entry.path === config.checkpoint);
+    renderTaskPresets(item);
     const notes = [];
     if (item) {
       const details = [item.space ? names[item.space] : "动作空间待核对"];
@@ -188,6 +251,7 @@
   }
 
   function change(key, value) {
+    settingsEdited = true;
     config[key] = value;
     if (key === "interventionEnabled" && value) {
       config.rlEnabled = true; config.record = true; config.rtcEnabled = false;
@@ -215,7 +279,7 @@
       selectionMessage = "";
       populateCheckpoints();
     }
-    if (config.model !== "xiaomi" || config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled) config.asyncEnabled = false;
+    if (!["xiaomi", "g05"].includes(config.model) || config.rtcEnabled || config.record || config.rlEnabled || config.interventionEnabled || config.masterSyncEnabled) config.asyncEnabled = false;
     $("async-enabled").checked = config.asyncEnabled;
     dirty = true;
     storageError = "";
@@ -232,6 +296,7 @@
   for (const [id, key] of Object.entries({
     task: "task", "dataset-name": "datasetName", "output-dir": "outputDir",
   })) $(id).addEventListener("input", () => change(key, $(id).value));
+  $("task-preset")?.addEventListener("change", () => change("task", $("task-preset").value));
   $("duration").addEventListener("input", () => {
     const value = parseInt($("duration").value, 10);
     change("duration", Number.isFinite(value) ? value : 60);

@@ -24,7 +24,7 @@
   </svg>
   <header class="topbar">
     <div class="brand"><span class="brand-mark">N</span><div><h1>推理平台</h1><span>NERO / Piper</span></div></div>
-    <nav aria-label="主导航"><a class="nav-link" href="http://127.0.0.1:7863">模型训练</a><span class="nav-active">实时推理</span></nav>
+    <nav aria-label="主导航"><a class="nav-link" href="http://127.0.0.1:7863">模型训练</a><span class="nav-active">实时推理</span><a class="nav-link" href="/harness">Agent Harness</a></nav>
     <div class="top-actions"><span class="stage-badge">模型 · 推理与保存</span><button id="save-config" class="button compact"><svg><use href="#i-save"/></svg>保存配置</button></div>
   </header>
   <div class="setup-bar">
@@ -63,7 +63,7 @@
         </div>
         <p id="space-description" class="field-note">模型输出末端位置、姿态和夹爪动作。</p>
         <label for="model">基座模型</label>
-        <select id="model"><option value="pi05">π0.5 · LeRobot</option><option value="fastwam">FastWAM · LeRobot</option><option value="xiaomi">Xiaomi-Robotics-1</option><option value="g05">G0.5</option><option value="cosmos">Cosmos Policy</option><option value="openwam" disabled>OpenWAM · 暂不接入</option></select>
+        <select id="model"><option value="pi05">π0.5 · LeRobot</option><option value="dm05">DM0.5 · LeRobot</option><option value="fastwam">FastWAM · LeRobot</option><option value="xiaomi">Xiaomi-Robotics-1</option><option value="g05">G0.5</option><option value="cosmos">Cosmos Policy</option><option value="lawam">LaWAM</option><option value="lingbot_vla_v2">LingBot-VLA 2.0</option><option value="openwam" disabled>OpenWAM · 暂不接入</option></select>
         <label for="checkpoint-source">Checkpoint 来源</label>
         <select id="checkpoint-source">
           <option value="outputs">扫描 outputs 文件夹</option>
@@ -83,6 +83,7 @@
         <p id="config-issue" class="config-issue" role="status" hidden></p>
         <button type="button" id="load-model" class="button full">加载 π0.5</button>
         <button type="button" id="unload-model" class="text-button" disabled>卸载模型</button>
+        <button type="button" id="sync-loaded-settings" class="text-button" hidden>使用已加载配置</button>
         <p id="model-message" class="field-note" role="status">加载会校验机械臂、动作表示、相机与归一化配置。</p>
         <p id="camera-fallback-message" class="field-note" role="status" hidden></p>
       </section>
@@ -114,6 +115,7 @@
       <section class="panel">
         <div class="panel-heading"><h2>任务设置</h2></div>
         <label for="task">任务指令</label>
+        <select id="task-preset" aria-label="选择训练任务" hidden></select>
         <textarea id="task" rows="4" placeholder="例如：pick up the black thing into the box"></textarea>
         <label for="duration">单集测试时长（秒）</label>
         <input id="duration" type="number" min="1" max="600" step="1" inputmode="numeric" value="60">
@@ -123,7 +125,7 @@
         <input id="execution-steps" type="number" min="0" max="100" step="1" inputmode="numeric" value="0">
         <p id="action-chunk-note" class="field-note">0 使用模型默认值。执行前若干步后重新读取图像并预测；修改后需重新加载。</p>
         <label class="switch-row" for="async-enabled"><span>异步预取</span><input id="async-enabled" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
-        <p id="async-note" class="field-note">执行当前轨迹时提前预测，已排队动作用于衔接；保留限速与停止保护。异步模式暂不保存运行数据。</p>
+        <p id="async-note" class="field-note">执行当前轨迹时提前预测，保留当前目标，检查后衔接新轨迹；保留限速与停止保护。异步模式暂不保存运行数据。</p>
         <label class="switch-row" for="rtc-enabled"><span>RTC 连续推理</span><input id="rtc-enabled" type="checkbox" role="switch" checked><span class="switch-track" aria-hidden="true"></span></label>
         <p id="rtc-note" class="field-note">边执行边预测，以未执行动作衔接下一段，减少段间停顿。关闭后使用原逐段模式。</p>
         <div class="task-summary"><span>单集测试</span><strong>由主机按时长运行，允许切换到后台</strong></div>
