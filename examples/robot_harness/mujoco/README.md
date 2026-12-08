@@ -18,6 +18,32 @@ MUJOCO_GL=egl PYTHONPATH=examples/inference_platform UV_CACHE_DIR=/tmp/leon-uv-c
 
 `--program` 接受同一 Code Policy 格式的自定义七阶段轨迹。`--gun-offset DX DY` 以右臂基座坐标的米为单位改变初始物体位置，`--gun-yaw-offset DEG` 改变朝向。把固定 EP81 程序放到偏移场景可用作对照，程序本身会保留原来的目标。
 
+## 偏移适应
+
+`--gun-offset` 和 `--gun-yaw-offset` 只移动场景里的物体。把固定 EP81 程序放到偏移场景会失败：抓取位置不变，物体不在那里。`adapt_code_policy.py` 按新的物体位姿重新生成轨迹。接近、抓取、抬升按「演示物体位姿 → 新物体位姿」的刚体变换做任务空间变形；转运阶段把变形平滑释放回托盘轨迹；入槽、松夹和撤离保持 EP81 原关节。逆解的零空间锚定在 EP81 关节上，零偏移时逐点还原原程序。
+
+```bash
+# 生成适配程序（DX、DY 为米，YAW 为度；也可用 --target-gun X Y YAW_DEG 给绝对位姿）
+PYTHONPATH=examples/inference_platform UV_CACHE_DIR=/tmp/leon-uv-cache \
+  uv run --no-sync python examples/robot_harness/adapt_code_policy.py \
+  --gun-offset 0.035 -0.03 --gun-yaw-offset 20
+
+# 在相同偏移的仿真里回放
+MUJOCO_GL=egl PYTHONPATH=examples/inference_platform UV_CACHE_DIR=/tmp/leon-uv-cache \
+  uv run --offline --no-sync --with 'mujoco==3.4.0' python examples/robot_harness/mujoco/simulate.py \
+  replay --program outputs/robot_harness/code_policy/adapted/body_dx+0.035_dy-0.030_yaw+20.json \
+  --gun-offset 0.035 -0.03 --gun-yaw-offset 20 --require-success
+```
+
+`replay --localize` 不需要预先给物体位姿：先从头部相机 RGB-D 估计筋膜枪位姿（`localize.py`，假设桌面和托盘是已知夹具），再据此生成并回放适配程序。场景布局只用于评分；估计结果和误差写在 `report.json` 的 `localization` 里，估计不可信时不执行。
+
+`compare_offsets.py` 在同一批布局上比较固定 EP81、按真值位姿适配、按 RGB-D 定位适配三种方案，用同一套评分，结果写到 `outputs/robot_harness/mujoco/comparison/<时间>/summary.json`。
+
+```bash
+MUJOCO_GL=egl PYTHONPATH=examples/inference_platform UV_CACHE_DIR=/tmp/leon-uv-cache \
+  uv run --offline --no-sync --with 'mujoco==3.4.0' python examples/robot_harness/mujoco/compare_offsets.py --localize
+```
+
 ## Agent 接口和结果
 
 `environment.py` 中的 `NeroSim` 支持 `reset(positions)`、`step(positions, seconds)`、`state()` 和 `observe(camera)`。`observe` 返回 RGB、米制深度、相机内参、光学坐标系到基座的变换以及当前关节反馈。`pixel_to_base` 将图像点和深度换算为基座系三维点。Agent 可从这些观测生成新轨迹，回放评分使用独立的物体真值。

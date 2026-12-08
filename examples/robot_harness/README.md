@@ -12,6 +12,8 @@ PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_ha
 
 生成的程序保存在 `outputs/robot_harness/code_policy/body.json`。Python 源码可以审阅、修改并重新编译。服务读取经过校验的数值轨迹和 SHA-256，MCP 决策 `run_code` 每次只执行当前 `next_stage`，`chunks` 固定为 1。运行前确认编译版本、EP81 参考图、实物位置与托盘方向。EP81 起点与此前 VLA 页面使用的 EP0 起点不同。
 
+物体位置或朝向与 EP81 不同时，用 `adapt_code_policy.py` 按新位姿重新生成轨迹（真机需要先完成相机外参和夹爪 TCP 标定）；仿真里的验证见 [MuJoCo 仿真说明](mujoco/README.md) 的「偏移适应」。
+
 切换到此入口前先结束使用同一台机械臂和相机的现有控制进程。`--code-origin` 将「回到任务起点」配置为 EP81 的起点。回位是独立动作，先核对现场路径。
 
 ```bash

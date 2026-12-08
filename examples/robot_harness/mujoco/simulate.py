@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import os
+import sys
 from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,14 @@ from inference_platform.code_policy import BODY_PROGRAM, CodeProgram, retime
 from scene import SceneLayout, build_scene
 
 from lerobot.robots.nero_dual_eef.nero_dual_eef import joints_to_eef10
+
+# The trajectory adapter is a sibling of this directory.
+HARNESS = Path(__file__).resolve().parents[1]
+if str(HARNESS) not in sys.path:
+    sys.path.insert(0, str(HARNESS))
+
+from adapt_code_policy import DEMO_GUN, build as build_adapted  # noqa: E402
+from localize import GunEstimate, estimate_gun  # noqa: E402
 
 DEFAULT_RUNS = DEFAULT_OUTPUT.parent / "runs"
 FRAME_SIZE = (640, 480)
@@ -94,6 +103,74 @@ def fk_check(sim: NeroSim, program: CodeProgram) -> dict:
         reference = np.asarray(joints_to_eef10(point[:7], point[7]))[:3]
         errors.append(float(np.linalg.norm(sim.data.xpos[sim.link7] - reference)))
     return {"poses": len(errors), "max_flange_position_error_m": max(errors)}
+
+
+def localize_gun(sim: NeroSim, program: CodeProgram) -> GunEstimate:
+    """Estimate the gun pose from the head RGB-D view at the program start."""
+    sim.reset(program.start)
+    _, depth, meta = sim.observe("head", *FRAME_SIZE)
+    return estimate_gun(depth, np.asarray(meta["intrinsics"]), np.asarray(meta["camera_to_base"]))
+
+
+def adapt_to_estimate(
+    program: CodeProgram, estimate: GunEstimate, output: Path, limits: np.ndarray
+) -> tuple[CodeProgram, dict]:
+    """Write the program adapted to an estimated gun pose and load it back."""
+    target = (estimate.x, estimate.y, math.degrees(estimate.yaw))
+    document, summary = build_adapted(program, target, DEMO_GUN, limits=limits)
+    path = output / "program.json"
+    path.write_text(json.dumps(document, indent=2, allow_nan=False))
+    return CodeProgram.load(path), summary
+
+
+def localized_replay(
+    sim: NeroSim, program: CodeProgram, layout: SceneLayout, output: Path, *, images: bool, movie: bool
+) -> dict:
+    """Estimate the gun from the head RGB-D at the start, then replay the adapted program.
+
+    The scene layout is ground truth for scoring only; the program is built from
+    the estimate. An implausible estimate is reported and nothing is executed.
+    """
+    estimate = localize_gun(sim, program)
+    position_error, yaw_error = estimate.error(layout.gun_xy, layout.gun_yaw)
+    localization = {
+        "estimate": {
+            "x": estimate.x,
+            "y": estimate.y,
+            "yaw_deg": math.degrees(estimate.yaw),
+            "points": estimate.points,
+            "length": estimate.length,
+            "width": estimate.width,
+        },
+        "truth": {
+            "x": layout.gun_xy[0],
+            "y": layout.gun_xy[1],
+            "yaw_deg": math.degrees(layout.gun_yaw),
+        },
+        "position_error_mm": position_error * 1000,
+        "yaw_error_deg": yaw_error,
+    }
+    report = {
+        "mode": "simulation",
+        "mujoco": mujoco.__version__,
+        "agilex_revision": COMMIT,
+        "localization": localization,
+        "success": False,
+        "error": (
+            f"gun localization is not plausible: {estimate.length:.3f} x {estimate.width:.3f} m footprint"
+        ),
+    }
+    if not estimate.plausible:
+        return report
+    try:
+        adapted, summary = adapt_to_estimate(program, estimate, output, sim.limits)
+        report = replay(sim, adapted, output, images=images, movie=movie)
+    except ValueError as exc:
+        report["error"] = str(exc)
+        return report
+    # replay() returns its own report; attach the estimate it was built from.
+    report["localization"] = {**localization, "adapted": summary}
+    return report
 
 
 def replay(sim: NeroSim, program: CodeProgram, output: Path, *, images: bool, movie: bool) -> dict:
@@ -241,6 +318,11 @@ def main() -> None:
     parser.add_argument("--images", action="store_true", help="Save RGB and metric .npy depth per stage")
     parser.add_argument("--video", action="store_true", help="Write a two-view H.264 MP4")
     parser.add_argument(
+        "--localize",
+        action="store_true",
+        help="Estimate the gun from the head RGB-D at the start and replay the program adapted to it",
+    )
+    parser.add_argument(
         "--require-success", action="store_true", help="Exit nonzero on a failed simulated task"
     )
     args = parser.parse_args()
@@ -265,6 +347,8 @@ def main() -> None:
                 "initial": sim.snapshot(),
                 "fk": fk_check(sim, program),
             }
+        elif args.localize:
+            report = localized_replay(sim, program, layout, output, images=args.images, movie=args.video)
         else:
             report = replay(sim, program, output, images=args.images, movie=args.video)
         report["layout"] = asdict(layout)
@@ -275,7 +359,8 @@ def main() -> None:
         json.dumps(
             {
                 "output": str(output.resolve()),
-                "fk": report["fk"],
+                "fk": report.get("fk"),
+                "localization": report.get("localization"),
                 "success": report.get("success"),
                 "checks": report.get("checks"),
                 "error": report.get("error"),
