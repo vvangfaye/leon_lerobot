@@ -15,7 +15,7 @@ HARNESS = Path(__file__).resolve().parents[2] / "robot_harness"
 if str(HARNESS) not in sys.path:
     sys.path.insert(0, str(HARNESS))
 
-from adapt_code_policy import TOOL_CENTER, flange_pose, solve_targets, warp_targets, yaw_frame  # noqa: E402
+from adapt_code_policy import TOOL_CENTER, flange_pose, solve_near, solve_targets, warp_targets, yaw_frame  # noqa: E402
 from gun_pose import GUN_POSES, ORIGIN_FROM_FREE, gun_frame, load_gun_poses  # noqa: E402
 from plan_pick_place import (  # noqa: E402
     GRASP_FROM_FREE,
@@ -25,6 +25,7 @@ from plan_pick_place import (  # noqa: E402
     TABLE_Z,
     above_seed,
     grasp_frame,
+    main,
     plan,
     plan_from_survey,
     survey_program,
@@ -216,3 +217,71 @@ def test_above_seed_stays_away_from_limits_and_the_wrist_singularity(program, gu
     margin = np.min(np.minimum(seed - LIMITS[:, 0], LIMITS[:, 1] - seed))
     assert math.degrees(margin) >= 8.0
     assert abs(math.degrees(seed[5])) >= 10.0
+
+
+def test_reference_program_with_hold_stages_is_rejected(program, planned, guns, tmp_path) -> None:
+    document, _ = planned
+    survey = load_valid(survey_program(document), tmp_path / "survey.json")
+    # A survey program installed as body.json has one-point stages; warping it would only hold still.
+    with pytest.raises(ValueError, match="hold"):
+        plan(survey, guns[0], guns[1], start=program.start[:7])
+
+
+def test_plan_from_the_grasp_height_only_moves_sideways(program, planned, guns, tmp_path) -> None:
+    document, _ = planned
+    gun_demo, gun_live = guns
+    current = np.array(document["segments"][1]["points"])[-1].copy()  # the closing ends at the grasp pose
+    current[7] = 0.0697
+    z7 = grasp_frame(gun_live)[1][:2, 2]
+    z7 = z7 / np.linalg.norm(z7)
+    shifted = (gun_live[0] + 0.0045 * z7[0], gun_live[1] + 0.0045 * z7[1], gun_live[2])
+    resumed, summary = plan_from_survey(
+        program, gun_demo, shifted, current=current[:7], jaw_now=0.0697, open_jaw=0.0697, survey=0.0
+    )
+    load_valid(resumed, tmp_path / "resumed.json")
+    assert summary["lateral_mm"] == pytest.approx(4.5, abs=0.05)
+
+    approach = np.array(resumed["segments"][0]["points"])
+    assert np.allclose(resumed["start"][:7], current[:7])
+    assert all(abs(tool_centre(row)[2] - GUN_Z) < 1e-4 for row in approach)  # stays at the grasp height
+    assert np.all(np.diff(approach[:, 7]) == 0)  # the jaws do not move
+    sideways = [np.linalg.norm(tool_centre(row)[:2] - tool_centre(current)[:2]) * 1000 for row in approach]
+    assert sideways[-1] == pytest.approx(4.5, abs=0.05)
+    grasp = np.array(resumed["segments"][1]["points"])
+    assert np.allclose(grasp[:, :7], approach[-1, :7], atol=1e-9)
+    assert grasp[-1, 7] == pytest.approx(float(stage(program, "grasp")[-1, 7]))
+
+
+def test_cli_lateral_shift_starts_from_the_actual_tool_position(program, planned, tmp_path, monkeypatch) -> None:
+    document, _ = planned
+    survey = np.array(document["segments"][0]["points"])[-1].copy()
+    survey[7] = 0.0636
+    position, rotation = flange_pose(survey[:7])
+    z7 = rotation[:2, 2] / np.linalg.norm(rotation[:2, 2])
+    # The arm stopped 2 mm short of the planned survey pose, along the tool's z axis.
+    measured, _, _ = solve_near(
+        survey[:7], position + rotation @ TOOL_CENTER + 0.002 * np.r_[z7, 0.0], rotation, LIMITS, start=survey[:7]
+    )
+    measured = np.r_[measured, 0.0636]
+    poses = tmp_path / "gun_poses.json"
+    poses.write_text(json.dumps(load_gun_poses()))
+    output = tmp_path / "resumed.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "plan_pick_place.py",
+            "--program", str(BODY_PROGRAM),
+            "--gun-poses", str(poses),
+            "--from-survey", *(str(value) for value in measured),
+            "--lateral-mm", "-4.5",
+            "--open-jaw", "0.070",
+            "--output", str(output),
+        ],
+    )
+    main()
+    approach = np.array(json.loads(output.read_text())["segments"][0]["points"])
+    moved = tool_centre(approach[-1])[:2] - tool_centre(measured)[:2]
+    # The wrist measurement is relative to the fingertips, so the tool moves by exactly that much.
+    assert float(moved @ z7) * 1000 == pytest.approx(-4.5, abs=0.15)
+    assert np.allclose(approach[-1, :7], np.array(json.loads(output.read_text())["segments"][1]["points"])[-1, :7], atol=1e-9)

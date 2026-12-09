@@ -30,6 +30,7 @@ if str(HARNESS) not in sys.path:
     sys.path.insert(0, str(HARNESS))
 
 from adapt_code_policy import (  # noqa: E402
+    TOOL_CENTER,
     assemble,
     flange_pose,
     smoothstep,
@@ -138,6 +139,11 @@ def above_seed(
 
 
 def _tail(program: CodeProgram, p_f: np.ndarray, R_f: np.ndarray, gun_demo, gun_live, q_grasp: np.ndarray, limits: np.ndarray, table_z: float, radius: float):
+    # A survey or hold program installed as body.json has one-point stages; warping it would give a
+    # tail that only holds still, with the survey jaw as the bite.
+    for phase in ("grasp", "lift", "transfer", "place"):
+        if len(next(s for s in program.segments if s.phase == phase).points) < 2:
+            raise ValueError(f"the reference program's {phase} stage is a hold; pass the EP81 program with --program")
     targets, info = warp_targets(program, p_f, R_f, gun_demo, gun_live, gun_z=table_z + radius)
     segments, ik = solve_targets(targets, limits, q_grasp, TAIL)
     return segments, ik, info
@@ -307,6 +313,10 @@ def main() -> None:
         "that is minus the handle offset measured by wrist_alignment",
     )
     parser.add_argument("--open-jaw", type=float, default=0.070)
+    parser.add_argument(
+        "--survey-height", type=float, default=SURVEY,
+        help="with --from-survey: height of the measured state above the grasp; 0 corrects sideways at the grasp height",
+    )
     args = parser.parse_args()
     program = CodeProgram.load(args.program)
     poses = load_gun_poses(args.gun_poses)
@@ -315,10 +325,18 @@ def main() -> None:
     limits = checked_limits(JOINT_LIMITS)
     if args.from_survey is not None:
         measured = np.array(args.from_survey, dtype=float)
-        z7 = flange_pose(measured[:7])[1][:2, 2]
-        gun_live[:2] += args.lateral_mm / 1000.0 * z7 / np.linalg.norm(z7)
+        p_now, r_now = flange_pose(measured[:7])
+        z7 = r_now[:2, 2] / np.linalg.norm(r_now[:2, 2])
+        p_f, r_f = grasp_frame(tuple(gun_live))
+        tool_now = p_now + r_now @ TOOL_CENTER
+        tool_f = p_f + r_f @ TOOL_CENTER
+        # The wrist measurement is taken from the fingertips, so the shift is applied from where the
+        # tool actually is. The arm tracks a planned pose to within a millimetre or two, and that
+        # error would otherwise be added to the correction.
+        gun_live[:2] += args.lateral_mm / 1000.0 * z7 - (tool_f[:2] - tool_now[:2])
         document, summary = plan_from_survey(
-            program, gun_demo, tuple(gun_live), current=measured[:7], jaw_now=measured[7], open_jaw=args.open_jaw, limits=limits
+            program, gun_demo, tuple(gun_live), current=measured[:7], jaw_now=measured[7], open_jaw=args.open_jaw, limits=limits,
+            survey=args.survey_height,
         )
     else:
         start = program.start[:7] if args.start is None else np.array(args.start, dtype=float)

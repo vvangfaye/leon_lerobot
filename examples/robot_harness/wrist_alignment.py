@@ -42,32 +42,50 @@ class WristAlignment:
         return self.offset_mm * (camera_distance + handle_depth) / camera_distance
 
 
-def _widest_run(mask: np.ndarray) -> tuple[int, int] | None:
-    best, start = None, None
+def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    runs, start = [], None
     for index, value in enumerate(np.r_[mask, False]):
         if value and start is None:
             start = index
         if not value and start is not None:
-            if best is None or index - start > best[1] - best[0]:
-                best = (start, index)
+            runs.append((start, index))
             start = None
-    return best
+    return runs
 
 
-def row_edges(row: np.ndarray, *, threshold: int | None = None, centre: tuple[int, int] = CENTRE):
+def row_edges(
+    row: np.ndarray, *, threshold: int | None = None, centre: tuple[int, int] = CENTRE, bridge: int = 24
+):
     """Inner edge of each finger and both silhouette edges of the handle in one image row.
 
     The wrist camera exposes for the whole frame, so the handle can be almost black when the gripper
     shadows it. Unless ``threshold`` is given, the row's own Otsu threshold separates the handle and
     the fingers from the table between them.
+
+    A highlight on the handle can split its silhouette into two dark runs. Runs closer than
+    ``bridge`` pixels are joined again when the pixels between them are too dark to be table.
+    A run that reaches the edge of the searched columns belongs to a finger and is never joined.
     """
     window = np.ascontiguousarray(row[centre[0]:centre[1]]).reshape(1, -1)
     if threshold is None:
         threshold = int(cv2.threshold(window, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[0])
-    run = _widest_run(window.ravel() < threshold)
-    if run is None or run[1] - run[0] < 20:
+    flat = window.ravel()
+    runs = _runs(flat < threshold)
+    if not runs:
         return None
-    left, right = centre[0] + run[0], centre[0] + run[1] - 1
+    start, end = max(runs, key=lambda run: run[1] - run[0])
+    if end - start < 20:
+        return None
+    limit = 0.5 * (threshold + float(flat.max()))
+    merged = True
+    while merged:
+        merged = False
+        for a, b in runs:
+            if 0 < a - end <= bridge and b < len(flat) and flat[end:a].max() < limit:
+                end, merged = b, True
+            elif 0 < start - b <= bridge and a > 0 and flat[b:start].max() < limit:
+                start, merged = a, True
+    left, right = centre[0] + start, centre[0] + end - 1
     left_finger = np.nonzero(row[: left - 3] < threshold)[0]
     right_finger = np.nonzero(row[right + 4:] < threshold)[0]
     if not len(left_finger) or not len(right_finger):
