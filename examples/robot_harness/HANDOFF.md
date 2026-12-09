@@ -3,8 +3,8 @@
 ## 仓库与提交
 
 - 接管分支 `claude/agentic-harness`，提交 `27e9a3ed`：Codex 未提交的 harness 与 inference_platform 工作快照（44 个文件），未推送。`codex/pi05-recap-rl` 仍在 `ec3d422b`。
-- 提交 `22150c99`：按新枪位姿适配 Code Policy、头部 RGB-D 定位。提交 `42f02099`（2026-12-09）：12-08 真机取放的临时代码移入仓库并补测试（33 个文件）。均未推送。
-- 仓库没有配置 `user.name` 和 `user.email`；`42f02099` 沿用了本分支此前提交的作者身份（Wang Yu `<wy892322@icloud.com>`），只对这一次提交生效，没有改 git 配置。
+- 提交 `22150c99`：按新枪位姿适配 Code Policy、头部 RGB-D 定位。提交 `296b689b`（2026-12-09）：12-08 真机取放的临时代码移入仓库并补测试（33 个文件）。其后的提交记录 MuJoCo 测试的结果，见 `git log --oneline`。均未推送。
+- 仓库没有配置 `user.name` 和 `user.email`；这两次提交沿用了本分支此前提交的作者身份（Wang Yu `<wy892322@icloud.com>`），只对单次提交生效，没有改 git 配置。
 - 其余 Codex 未提交工作没有动：27 个已跟踪文件的改动（`model_comparison`、`nero_to_nero`、`lawam`、`src/lerobot`）和 `examples/model_comparison` 下的未跟踪文件。
 
 ## 运行状态
@@ -79,13 +79,21 @@ harness 的几条行为（踩过的坑）：
 - 新模块：`head_camera.py`、`live_registration.py`、`gun_pose.py`、`calibrate_head_camera.py`、`track_head_features.py`、`wrist_alignment.py`、`plan_pick_place.py`、`stage_program.py`、`drive_harness.py`。
 - 修改：`adapt_code_policy.py` 增加 6 自由度变形（`warp_targets` 等）；`mujoco/scene.py` 增加 `gun_model="measured"` 和 `exclude_link5_link7` 两个默认关闭的选项。
 - 验证（不依赖 MuJoCo 的部分）：新测试与原有测试全部通过。`plan_pick_place.py` 生成的完整程序与 12-08 现场用的程序逐点一致（只差枪原点常数 0.093 与 0.0935 带来的 ≤3.8e-3 rad）；`stage_program.continue_from` 复现 12-08 的 stageB（逐点一致）、stageC（≤2.5e-4 rad）、stageD（≤3.3e-5 rad）。
-- 验证（需要 MuJoCo）：`tests/test_pick_place_sim.py` 和 `tests/test_calibrate_head_camera.py` 已写好，但 12-09 再次执行时被权限分类器拦下，**尚未跑通**。执行命令：`MUJOCO_GL=egl PYTHONPATH=examples/inference_platform UV_CACHE_DIR=/tmp/leon-uv-cache uv run --offline --no-sync --with 'mujoco==3.4.0' python -m pytest -q examples/inference_platform/tests/test_pick_place_sim.py examples/inference_platform/tests/test_calibrate_head_camera.py`。
+- 验证（需要 MuJoCo，用户 12-09 批准后执行）：标定求解复现 `calibration/head_camera.json`，相机位置和旋转到 1e-9，焦距差 3.2e-6 px（825.287139 对 825.287136，两次最小二乘的终止点不同）。仿真回放结果见下一节。
 - 移入时更正的两处：`live_registration.py` 报告的托盘角点误差原先取的是 RANSAC 内点里的最后四个，不是托盘四角；右前角实际偏 7.3 px，已改为四个角都计入。`wrist_alignment.py` 原先用固定阈值和线性外推，勘察高度的画面曝光偏暗时不准，改为逐行 Otsu 阈值加指尖处直接取带状均值。
-- 仿真里量得的事实：按实测外形建模的枪重心在枪头之外，会向手柄一侧倾倒约 1–2°，抓取点比枪头中面低 3–4 mm。规划的抓取高度仍用 EP81 的 20 mm。
+
+## 仿真回放（2026-12-09）
+
+把 `plan_pick_place.py` 按真机测得的枪位姿生成的程序放到 MuJoCo 里回放（`tests/test_pick_place_sim.py`）：
+
+- **简化枪模型（`gun_model="box"`）：成功**，六项检查全过，入槽偏差 24.8 mm（阈值 25 mm）。规划的运动学在仿真里成立。
+- **实测外形枪模型（`gun_model="measured"`）：失败**，标记为 `xfail(strict=True)`。枪被夹起（闭合到 39.3 mm），但转运途中在夹爪里慢慢垂转，从 6° 转到 53°，最后在托盘边沿被撬出，夹爪被撑到 105 mm。垂转期间两指一直有接触，没有碰桌面或托盘。
+- 原因在模型：实测模型的握柄是圆柱面，重心在抓取点后方 37 mm，夹爪只能靠摩擦保持姿态；枪静置时本来就向手柄一侧倾 4.7°。真机 12-08 用同一类程序完成了取放。
+- 没有改模型去迎合测试。要在仿真里验证实测外形，需要给握柄一个非圆截面或标定夹持力矩，这属于新的建模工作。
 
 ## 下一步
 
 - 机械臂：用户 12-09 已把筋膜枪放进盒子。需要收尾时用服务自带的"收起并失能"（`drive_harness.py park`，先收拢到折叠位再失能）；"回到任务起点"后直接失能会让手臂下落。
-- 跑通上面两个需要 MuJoCo 的测试（需要用户明确批准执行 `mujoco==3.4.0`）。
+- 仿真里的实测外形枪模型无法保持夹持姿态（见「仿真回放」）。是否给握柄建非圆截面、标定夹持力矩，或调整规划的抬升高度，需要用户决定。
 - 相机 `Corrupt JPEG data` 的来源需要重启服务后长时间观察。
 - 尚未做的建议：重复性验证（同一枪位姿多次取放）、真机头部相机外参标定、场景变化阈值复核。
