@@ -7,6 +7,8 @@ decisions and confirms completion. Nothing moves without a ``run_code`` decision
 A decision belongs to one observation and expires with it (120 s at most). The runtime also takes
 a fresh capture before acting and discards a decision when the wrist image changed, so ``run``
 submits each phase as soon as an observation is published and retries against the newest one.
+``wait --reason`` asks for a fresh observation instead of acting, which restarts the window while
+the operator is still measuring; a run that is left alone for 120 s ends as a timeout.
 """
 
 from __future__ import annotations
@@ -180,6 +182,33 @@ class Client:
             print("finish not acknowledged after attempt", attempt)
         return None
 
+    def observe(self, reason: str, attempts: int = 6) -> dict | None:
+        """Ask for a fresh observation instead of acting, which restarts the decision window.
+
+        The evaluation repeats what the driver reported for the phase the harness has reached; it is
+        not a new visual judgement, and nothing moves.
+        """
+        for attempt in range(1, attempts + 1):
+            state = self.wait_pending()
+            if state is None:
+                print("no pending observation")
+                return None
+            observation_id = state["pending"]["observation_id"]
+            index = state.get("policy_chunks", 0)
+            reached = PHASES[index - 1] if index else PHASES[0]
+            body = decision_body(state["run_id"], observation_id, "observe", evaluation_for(reached, reason))
+            if self.post("/api/harness/decision", body) is None:
+                return None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                time.sleep(0.3)
+                now = self.harness() or {}
+                if now.get("closed") or (now.get("pending") or {}).get("observation_id") != observation_id:
+                    print("observation refreshed on attempt", attempt)
+                    return now
+            print("observe not acknowledged after attempt", attempt)
+        return None
+
     def move_home(self, kind: str = "park", *, timeout: float = 180.0) -> bool:
         """Fold the arm with the service's park (or send it home) while renewing the job's lease.
 
@@ -249,6 +278,7 @@ def main() -> None:
     p = sub.add_parser("frames"); p.add_argument("directory", type=Path)
     p = sub.add_parser("start"); p.add_argument("--timeout", type=float, default=120.0); p.add_argument("--duration", type=float, default=600.0)
     p = sub.add_parser("wait"); p.add_argument("--seconds", type=float, default=120.0)
+    p.add_argument("--reason", default=None, help="keep the run alive this long by asking for fresh observations")
     for name in ("run", "finish"):
         p = sub.add_parser(name)
         p.add_argument("--reason", required=True)
@@ -274,8 +304,18 @@ def main() -> None:
     elif args.command == "start":
         print("started" if client.start(timeout=args.timeout, duration=args.duration) else "start failed")
     elif args.command == "wait":
-        state = client.wait_pending(args.seconds)
-        print("pending" if state else "no pending observation")
+        if args.reason is None:
+            state = client.wait_pending(args.seconds)
+            print("pending" if state else "no pending observation")
+        else:
+            # The decision window is 120 s at most; a refresh every minute keeps the run open.
+            deadline = time.monotonic() + args.seconds
+            while time.monotonic() < deadline:
+                state = client.observe(args.reason)
+                if state is None or state.get("closed"):
+                    break
+                time.sleep(min(60.0, max(0.0, deadline - time.monotonic())))
+            status(client)
     elif args.command == "stop":
         state = client.harness()
         print(client.post("/api/harness/stop", {"run_id": state["run_id"]}) if state else "no harness running")

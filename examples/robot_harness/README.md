@@ -61,6 +61,14 @@ PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_ha
 
 之后的阶段用 `stage_program.continue_from(document, measured, resume_at, place_offset=…)` 生成，每个阶段的起点和夹爪值都取实测值。harness 的几条行为见 [HANDOFF.md](HANDOFF.md) 的「真机取放」。
 
+一次决策属于一次观测，观测发布后 120 秒内没有决策，运行就以"决策超时"结束。需要更多时间时用 `wait --reason`：它提交"继续观察"决策，刷新观测并重新开始 120 秒窗口，机械臂不动。
+
+```bash
+uv run --no-sync python examples/robot_harness/drive_harness.py wait --seconds 300 --reason "正在测量手柄偏差"
+```
+
+一次运行最长 600 秒（服务端限制），超过后用 `stage_program.continue_from` 从实测状态续接。
+
 **失能注意**：NERO 关节失能后没有保持力，手臂会下落。收尾用 `drive_harness.py park`（先收拢到折叠位再失能），不要用「回到任务起点」后直接失能。
 
 Python 计算目标与机器人执行接口的分工参考 [Code as Policies](https://code-as-policies.github.io/)。可读轨迹代码和带观测证据的运行记录参考 [RoboHarness](https://github.com/BinceQu/RoboHarness)。需要适应部件位置变化时，可在相机和 TCP 标定后用 [ReKep](https://rekep-robot.github.io/) 的阶段几何约束表达抓取和槽位关系。

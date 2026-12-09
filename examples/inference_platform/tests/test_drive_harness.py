@@ -90,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
                 fake.finish_confirmations += 1
                 if fake.finish_confirmations >= 2:
                     fake.closed = True
-            elif len(fake.decisions) > 1:
+            elif body["action"] == "run_code" and len(fake.decisions) > 1:
                 fake.chunks += 1
             self._send({"accepted": True})
         elif self.path == "/api/harness/start":
@@ -168,3 +168,22 @@ def test_two_confirmations_close_the_run(service) -> None:
     assert second is not None and second["closed"] and second["outcome"] == "success"
     assert [decision["action"] for decision in fake.decisions] == ["finish", "finish"]
     assert fake.decisions[0]["evaluation"] == finish_evaluation("the gun is in the tray")
+
+
+def test_observe_refreshes_the_observation_without_running_a_phase(service) -> None:
+    client, fake = service
+    fake.chunks = 2
+    state = client.observe("still measuring")
+    assert state is not None and not state["closed"]
+    assert fake.chunks == 2
+    assert state["pending"]["observation_id"] == "obs-1"
+    assert [decision["action"] for decision in fake.decisions] == ["observe"]
+    # The evaluation repeats what was reported for the phase the harness has reached.
+    assert fake.decisions[0]["evaluation"] == evaluation_for("grasp", "still measuring")
+
+
+def test_observe_reports_a_run_that_no_longer_awaits_a_decision(service) -> None:
+    client, fake = service
+    fake.closed = True
+    assert client.observe("too late") is None
+    assert fake.decisions == []
