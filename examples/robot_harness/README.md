@@ -22,6 +22,47 @@ uv run --no-sync python examples/inference_platform/run.py --code-origin
 
 在 `/harness` 选择 **Code Policy**，或让现场操作者确认后通过 `run.py start --executor code --task body --duration 300` 启动。校验不通过时结束或保持观察。当前仅支持固定布局主体，撤离依赖离线 NERO IK 验证，未建立环境碰撞模型或接触力反馈。桌面布局变化需要另做工作台标定和轨迹验证。
 
+## 单目定位与专用规划（2026-12-09 移入仓库）
+
+真机头部相机只有 RGB，没有深度。12-08 晚的真机取放用下面的模块完成「看目标 → 生成轨迹 → 抓取 → 入槽」，临时代码已从 `/tmp/claude-handoff/calib/` 移入仓库并补了测试。数据在 `calibration/`。
+
+| 模块 | 作用 |
+| --- | --- |
+| `head_camera.py` | EP81 头部相机的针孔模型（1280×720），像素射线与桌面求交 |
+| `track_head_features.py`、`calibrate_head_camera.py` | 在 EP81 视频里跟踪肘部三叶标记和腕部接口环，用 MuJoCo 正解求相机位姿 |
+| `live_registration.py` | 真机 640×480 画面到 EP81 画面的单应矩阵。**只对桌面平面可靠**，桌面上方的点有视差 |
+| `gun_pose.py` | 手柄自由端加轮廓中心线，经射线与桌面求交得到枪位姿 |
+| `wrist_alignment.py` | 不做标定，直接在腕部画面里量手柄相对两指尖的横向偏差 |
+| `plan_pick_place.py` | 专用规划：从枪正上方接近，工具竖直、夹爪横跨手柄；抬升到撤离由 EP81 程序按 6 自由度变形得到 |
+| `stage_program.py` | 从实测状态续接后续阶段（闭合、抬升、转运、入槽、松夹、撤离），保持段用实测夹爪值 |
+| `drive_harness.py` | 安装程序、启动运行、逐阶段执行、完成确认、收起并失能 |
+
+典型流程（真机动作需要操作者在场并逐次授权）：
+
+```bash
+# 1. 量枪位姿，写入 calibration/gun_poses.json
+PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/gun_pose.py
+
+# 2. 生成完整程序和只接近到枪上方 4 cm 的勘察程序
+PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/plan_pick_place.py \
+  --output outputs/robot_harness/code_policy/planned.json \
+  --survey-output outputs/robot_harness/code_policy/survey.json
+
+# 3. 安装勘察程序并执行接近；之后在腕部画面里量手柄偏差
+uv run --no-sync python examples/robot_harness/drive_harness.py install outputs/robot_harness/code_policy/survey.json
+uv run --no-sync python examples/robot_harness/drive_harness.py start
+uv run --no-sync python examples/robot_harness/drive_harness.py run approach --reason "枪上方勘察"
+
+# 4. 从勘察位姿继续：横向修正、下降、闭合
+PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/plan_pick_place.py \
+  --from-survey J1 J2 J3 J4 J5 J6 J7 JAW --lateral-mm 4.5 \
+  --output outputs/robot_harness/code_policy/stage_a.json
+```
+
+之后的阶段用 `stage_program.continue_from(document, measured, resume_at, place_offset=…)` 生成，每个阶段的起点和夹爪值都取实测值。harness 的几条行为见 [HANDOFF.md](HANDOFF.md) 的「真机取放」。
+
+**失能注意**：NERO 关节失能后没有保持力，手臂会下落。收尾用 `drive_harness.py park`（先收拢到折叠位再失能），不要用「回到任务起点」后直接失能。
+
 Python 计算目标与机器人执行接口的分工参考 [Code as Policies](https://code-as-policies.github.io/)。可读轨迹代码和带观测证据的运行记录参考 [RoboHarness](https://github.com/BinceQu/RoboHarness)。需要适应部件位置变化时，可在相机和 TCP 标定后用 [ReKep](https://rekep-robot.github.io/) 的阶段几何约束表达抓取和槽位关系。
 
 ## VLA 与通用 Harness 接口

@@ -16,9 +16,9 @@ if str(MUJOCO_DIR) not in sys.path:
 from localize import (  # noqa: E402
     GUN_HANDLE_END,
     GUN_HEAD_END,
+    GUN_TOP,
     GUN_WIDTH,
     MAX_HEIGHT,
-    MIN_HEIGHT,
     back_project,
     estimate_gun,
     fit_gun,
@@ -101,12 +101,42 @@ def test_segment_keeps_the_gun_and_drops_table_tray_and_arm() -> None:
     arm = np.array([[0.02 + 0.01 * i, 0.0, 0.3] for i in range(10)])
     cloud = np.vstack([gun, table, tray, arm])
     kept = largest_cluster(segment_gun(cloud, layout))
-    # The gun's underside is below the band; everything else of the gun is kept.
+    # The band starts at half the gun's height; everything of the gun above it is kept.
     height = gun[:, 2] - layout.table_z
-    expected = gun[(height > MIN_HEIGHT) & (height < MAX_HEIGHT)]
-    assert len(expected) > 0.5 * len(gun)
+    expected = gun[(height > 0.5 * GUN_TOP) & (height < MAX_HEIGHT)]
+    assert len(expected) > 0.3 * len(gun)
     assert len(kept) == len(expected)
     assert np.allclose(kept, expected)
+
+
+def test_noisy_table_stays_out_of_the_band() -> None:
+    layout = SceneLayout()
+    rng = np.random.default_rng(2)
+    table = np.array(
+        [[x, y, layout.table_z] for x in np.arange(-0.83, -0.11, 0.01) for y in np.arange(-0.57, 0.27, 0.01)]
+    )
+    table[:, 2] += rng.normal(0.0, 0.005, len(table))
+    # The band's floor is half the gun height, 3.9 sigma above the table.
+    assert len(segment_gun(table, layout, noise=0.005)) <= 12
+    assert len(segment_gun(table, layout)) <= 12
+
+
+def test_stray_points_do_not_move_the_fit() -> None:
+    layout = SceneLayout()
+    gun = gun_points(0.035, -0.03, 20.0, layout)
+    height = gun[:, 2] - layout.table_z
+    visible = gun[(height > 0.5 * GUN_TOP) & (height < MAX_HEIGHT)]
+    rng = np.random.default_rng(1)
+    sample = visible[rng.choice(len(visible), 3000, replace=False)]
+    # Ten depth pixels land 18 mm beside the gun, as depth edges do.
+    stray = sample[rng.choice(len(sample), 10, replace=False)] + np.array([0.0, -0.018, 0.0])
+    estimate = fit_gun(np.vstack([sample, stray]))
+    position, heading = estimate.error(
+        (layout.gun_xy[0] + 0.035, layout.gun_xy[1] - 0.03), layout.gun_yaw + math.radians(20.0)
+    )
+    assert position < 0.002
+    assert abs(heading) < 0.5
+    assert estimate.plausible
 
 
 def test_empty_band_is_reported() -> None:

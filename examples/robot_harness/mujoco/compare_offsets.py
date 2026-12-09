@@ -85,17 +85,20 @@ def device_limits(scene: Path) -> np.ndarray:
         sim.close()
 
 
-def localized_attempt(scene: Path, program: CodeProgram, layout: SceneLayout, output: Path) -> dict:
+def localized_attempt(
+    scene: Path, program: CodeProgram, layout: SceneLayout, output: Path, depth_noise: float = 0.0
+) -> dict:
     """Adapt to the gun pose estimated from the head RGB-D at the start, then replay."""
     output.mkdir(parents=True, exist_ok=False)
     sim = NeroSim(scene)
     try:
-        estimate = localize_gun(sim, program)
+        estimate = localize_gun(sim, program, depth_noise)
         position_error, yaw_error = estimate.error(layout.gun_xy, layout.gun_yaw)
         measured = {
             "localization_position_error_mm": round(position_error * 1000, 3),
             "localization_yaw_error_deg": round(yaw_error, 3),
             "localization_plausible": estimate.plausible,
+            "depth_noise": depth_noise,
         }
         if not estimate.plausible:
             return {"success": False, "error": "localization is not plausible", **measured}
@@ -134,6 +137,12 @@ def main() -> None:
         "--localize",
         action="store_true",
         help="Also run a variant that adapts to the gun pose estimated from the head RGB-D",
+    )
+    parser.add_argument(
+        "--depth-noise",
+        type=float,
+        default=0.0,
+        help="Gaussian depth noise in metres added to the head frame before the localized variant",
     )
     args = parser.parse_args()
 
@@ -177,7 +186,9 @@ def main() -> None:
             row["adapted"]["worst_ik_position_mm"] = round(summary["worst_ik_position_mm"], 4)
             row["adapted"]["largest_joint_step_deg"] = round(summary["largest_joint_step_deg"], 3)
         if args.localize:
-            row["localized"] = localized_attempt(scene, program, layout, directory / "localized")
+            row["localized"] = localized_attempt(
+                scene, program, layout, directory / "localized", args.depth_noise
+            )
         rows.append(row)
         localized = f"localized={'ok' if row['localized']['success'] else 'fail'} " if args.localize else ""
         print(
@@ -194,6 +205,7 @@ def main() -> None:
     }
     if args.localize:
         result["localized_success"] = sum(row["localized"]["success"] for row in rows)
+        result["depth_noise"] = args.depth_noise
     (output / "summary.json").write_text(json.dumps(result, indent=2, allow_nan=False))
     print(json.dumps({key: value for key, value in result.items() if key != "rows"}, indent=2))
     print(f"summary: {output / 'summary.json'}")

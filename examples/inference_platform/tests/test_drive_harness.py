@@ -1,0 +1,170 @@
+"""Check the harness driver's decisions and its retry against a fake service."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from inference_platform.code_policy import PHASES as RUNTIME_PHASES
+from inference_platform.code_policy import REQUIREMENTS
+from inference_platform.robot_harness import STAGES
+
+HARNESS = Path(__file__).resolve().parents[2] / "robot_harness"
+if str(HARNESS) not in sys.path:
+    sys.path.insert(0, str(HARNESS))
+
+from drive_harness import (  # noqa: E402
+    FACTS,
+    PHASES,
+    STAGE_OF,
+    Client,
+    decision_body,
+    evaluation_for,
+    finish_evaluation,
+    next_phase,
+    start_body,
+)
+
+
+class Fake:
+    """A service that discards the first decision of a phase, as the runtime does on a changed scene."""
+
+    def __init__(self) -> None:
+        self.chunks = 0
+        self.observation = 0
+        self.decisions: list[dict] = []
+        self.closed = False
+        self.finish_confirmations = 0
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args) -> None:
+        pass
+
+    def _send(self, payload: dict, status: int = 200) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        fake: Fake = self.server.fake  # type: ignore[attr-defined]
+        if self.path != "/api/harness":
+            self._send({}, 404)
+            return
+        self._send(
+            {
+                "inference": {"revision": "revision-1"},
+                "harness": {
+                    "run_id": "run-1",
+                    "phase": "finished" if fake.closed else "awaiting_decision",
+                    "closed": fake.closed,
+                    "outcome": "success" if fake.closed else None,
+                    "policy_chunks": fake.chunks,
+                    "steps": fake.chunks,
+                    "pending": None
+                    if fake.closed
+                    else {
+                        "observation_id": f"obs-{fake.observation}",
+                        "next_stage": {"phase": next_phase(fake.chunks)},
+                        "state": [0.0] * 7 + [0.04],
+                        "frames": {},
+                    },
+                },
+            }
+        )
+
+    def do_POST(self) -> None:
+        fake: Fake = self.server.fake  # type: ignore[attr-defined]
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/harness/decision":
+            fake.decisions.append(body)
+            fake.observation += 1  # every decision is answered with a fresh observation
+            if body["action"] == "finish":
+                fake.finish_confirmations += 1
+                if fake.finish_confirmations >= 2:
+                    fake.closed = True
+            elif len(fake.decisions) > 1:
+                fake.chunks += 1
+            self._send({"accepted": True})
+        elif self.path == "/api/harness/start":
+            self._send({"ok": True})
+        else:
+            self._send({}, 404)
+
+
+@pytest.fixture
+def service():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.fake = Fake()  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield Client(f"http://127.0.0.1:{server.server_port}"), server.fake  # type: ignore[attr-defined]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_next_phase_follows_the_program_order() -> None:
+    assert PHASES == tuple(RUNTIME_PHASES)
+    assert [next_phase(index) for index in range(len(PHASES))] == list(PHASES)
+    assert next_phase(len(PHASES)) is None
+
+
+def test_evaluation_meets_what_the_runtime_requires() -> None:
+    for phase in PHASES:
+        evaluation = evaluation_for(phase, "because")
+        assert set(FACTS) <= set(evaluation)
+        for key, expected in REQUIREMENTS[phase].items():
+            assert evaluation[key] is expected, (phase, key)
+        assert evaluation["stage"] in STAGES
+        assert evaluation["stage"] == STAGE_OF[phase]
+        assert evaluation["failure"] == "none" and evaluation["confidence"] >= 0.85
+    completion = finish_evaluation("done")
+    assert completion["stage"] == "complete" and completion["stage"] in STAGES
+    assert not completion["object_held"] and all(completion[key] for key in FACTS if key != "object_held")
+
+
+def test_decision_and_start_bodies() -> None:
+    evaluation = evaluation_for("lift", "held")
+    assert decision_body("run", "obs", "run_code", evaluation) == {
+        "run_id": "run", "observation_id": "obs", "action": "run_code", "chunks": 1, "evaluation": evaluation,
+    }
+    body = start_body("rev", "digest", timeout=120.0, duration=600.0)
+    assert body["revision"] == "rev" and body["program_sha256"] == "digest" and body["executor"] == "code"
+    assert body["options"] == {"mode": "agent", "chunks_per_step": 1, "decision_timeout_s": 120.0}
+
+
+def test_run_phase_retries_when_the_runtime_discards_the_decision(service) -> None:
+    client, fake = service
+    assert client.run_phase("approach", "the gun is in view", settle=0.3) is True
+    assert len(fake.decisions) == 2
+    assert fake.chunks == 1
+    assert [decision["observation_id"] for decision in fake.decisions] == ["obs-0", "obs-1"]
+    assert fake.decisions[0]["evaluation"] == evaluation_for("approach", "the gun is in view")
+    assert fake.decisions[0]["action"] == "run_code"
+
+
+def test_run_phase_refuses_a_phase_the_harness_does_not_expect(service) -> None:
+    client, fake = service
+    fake.chunks = 2
+    assert client.run_phase("approach", "stale", settle=0.3) is False
+    assert fake.decisions == []
+
+
+def test_two_confirmations_close_the_run(service) -> None:
+    client, fake = service
+    fake.chunks = len(PHASES)
+    first = client.confirm("the gun is in the tray")
+    assert first is not None and not first["closed"]
+    second = client.confirm("still in the tray")
+    assert second is not None and second["closed"] and second["outcome"] == "success"
+    assert [decision["action"] for decision in fake.decisions] == ["finish", "finish"]
+    assert fake.decisions[0]["evaluation"] == finish_evaluation("the gun is in the tray")

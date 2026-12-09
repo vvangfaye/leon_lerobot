@@ -12,6 +12,12 @@ import numpy as np
 # The working point is between the two fingers, relative to the official link7.
 TOOL_CENTER = (0.160, 0.0, -0.0235)
 GUN_HALF_HEIGHT = 0.019
+# Measured gun, in the gun frame whose origin is the grasp point 75 mm from the handle's free end.
+# The handle tapers from 48 mm to 31 mm and is modelled as three cylinders: (x0, x1, radius).
+GUN_HANDLE_SEGMENTS = ((-0.094, -0.038, 0.024), (-0.038, 0.019, 0.020), (0.019, 0.075, 0.0155))
+GUN_BODY_X = (-0.130, -0.094)
+GUN_BODY_Y = (-0.068, 0.025)  # the nozzle side is the longer one
+GUN_BODY_HALF_HEIGHT = 0.025
 GUN_BODY = "gun"
 GUN_FREE_JOINT = "gun_free"
 TRAY_BODY = "tray"
@@ -36,6 +42,13 @@ class SceneLayout:
     arm_gravity_compensation: float = 1.0
     gripper_kp: float = 2500.0
     gripper_kv: float = 10.0
+    # "box" is the T-shaped collision model the RGB-D localizer and the offset comparison were
+    # scored with. "measured" is the gun seen in the head frames: a tapered handle and a body whose
+    # nozzle side is longer. The box handle pivots about the finger contact; the measured one does not.
+    gun_model: str = "box"
+    # The official link5 and link7 meshes overlap at every pose, which the solver reports as a
+    # permanent contact of up to 2.5 kN. Excluding the pair removes that artefact.
+    exclude_link5_link7: bool = False
 
     def __post_init__(self) -> None:
         if len(self.gun_xy) != 2 or len(self.tray_xy) != 2:
@@ -55,6 +68,8 @@ class SceneLayout:
         )
         if not all(math.isfinite(value) for value in values):
             raise ValueError("scene poses and servo settings must be finite")
+        if self.gun_model not in ("box", "measured"):
+            raise ValueError("gun_model must be 'box' or 'measured'")
         if self.tray_floor_z <= self.table_z:
             raise ValueError("the tray floor must be above the tabletop")
         if min(self.arm_kp, self.gripper_kp) <= 0 or min(self.arm_kv, self.gripper_kv) < 0:
@@ -145,6 +160,9 @@ def _workspace(world: ET.Element, layout: SceneLayout) -> None:
 
 
 def _gun(world: ET.Element, layout: SceneLayout) -> None:
+    if layout.gun_model == "measured":
+        _measured_gun(world, layout)
+        return
     gun = _body(world, GUN_BODY, (*layout.gun_xy, layout.table_z + GUN_HALF_HEIGHT + 0.001), layout.gun_yaw)
     ET.SubElement(gun, "freejoint", name=GUN_FREE_JOINT)
     # Approximate grip material and the distribution of mass inside the housing.
@@ -173,6 +191,47 @@ def _gun(world: ET.Element, layout: SceneLayout) -> None:
         "gun_end_cap",
         (-0.068, -0.050, 0.0),
         (0.020, 0.002, 0.014),
+        "0.07 0.08 0.09 1",
+        contype="0",
+        conaffinity="0",
+        mass="0",
+    )
+    _site(gun, GRASP_SITE, (0.0, 0.0, 0.0))
+
+
+def _measured_gun(world: ET.Element, layout: SceneLayout) -> None:
+    """Tapered handle and body as measured in the EP81 head frames; see ``GUN_HANDLE_SEGMENTS``."""
+    gun = _body(world, GUN_BODY, (*layout.gun_xy, layout.table_z + GUN_BODY_HALF_HEIGHT + 0.001), layout.gun_yaw)
+    ET.SubElement(gun, "freejoint", name=GUN_FREE_JOINT)
+    contact = {"friction": "2.5 0.04 0.001", "condim": "4", "solref": "0.006 1", "priority": "1"}
+    for index, (x0, x1, radius) in enumerate(GUN_HANDLE_SEGMENTS):
+        # A MuJoCo cylinder runs along its local z axis; rotate it onto the gun's x axis.
+        ET.SubElement(
+            gun,
+            "geom",
+            name=f"gun_handle_{index}",
+            type="cylinder",
+            pos=_numbers(((x0 + x1) / 2, 0.0, 0.0)),
+            size=_numbers((radius, (x1 - x0) / 2)),
+            quat="0.707107 0 0.707107 0",
+            rgba="0.16 0.18 0.20 1",
+            mass="0.08",
+            **contact,
+        )
+    _box(
+        gun,
+        "gun_head",
+        ((GUN_BODY_X[0] + GUN_BODY_X[1]) / 2, (GUN_BODY_Y[0] + GUN_BODY_Y[1]) / 2, 0.0),
+        ((GUN_BODY_X[1] - GUN_BODY_X[0]) / 2, (GUN_BODY_Y[1] - GUN_BODY_Y[0]) / 2, GUN_BODY_HALF_HEIGHT),
+        "0.25 0.27 0.30 1",
+        mass="0.09",
+        **contact,
+    )
+    _box(
+        gun,
+        "gun_end_cap",
+        ((GUN_BODY_X[0] + GUN_BODY_X[1]) / 2, GUN_BODY_Y[0] - 0.004, 0.0),
+        (0.018, 0.004, 0.014),
         "0.07 0.08 0.09 1",
         contype="0",
         conaffinity="0",
@@ -241,6 +300,12 @@ def build_scene(robot_xml: Path, output_xml: Path, *, layout: SceneLayout = Scen
     if keyframes is not None:
         # The stock keyframe only names the robot qpos, before adding a free body.
         root.remove(keyframes)
+    if layout.exclude_link5_link7:
+        contact = root.find("contact")
+        if contact is None:
+            contact = ET.Element("contact")
+            root.insert(list(root).index(world) + 1, contact)
+        ET.SubElement(contact, "exclude", body1="link5", body2="link7")
 
     _site(wrist, TOOL_SITE, TOOL_CENTER)
     _camera(wrist, "right", (0.118, -0.052, 0.059), (0.22, 0.0, -0.0235), (0.0, 1.0, 0.0), 75)

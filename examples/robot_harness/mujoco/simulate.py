@@ -105,11 +105,19 @@ def fk_check(sim: NeroSim, program: CodeProgram) -> dict:
     return {"poses": len(errors), "max_flange_position_error_m": max(errors)}
 
 
-def localize_gun(sim: NeroSim, program: CodeProgram) -> GunEstimate:
-    """Estimate the gun pose from the head RGB-D view at the program start."""
+def localize_gun(sim: NeroSim, program: CodeProgram, depth_noise: float = 0.0) -> GunEstimate:
+    """Estimate the gun pose from the head RGB-D view at the program start.
+
+    ``depth_noise`` adds Gaussian depth noise of that standard deviation in
+    metres to the rendered frame, to exercise the estimator against a sensor.
+    """
     sim.reset(program.start)
     _, depth, meta = sim.observe("head", *FRAME_SIZE)
-    return estimate_gun(depth, np.asarray(meta["intrinsics"]), np.asarray(meta["camera_to_base"]))
+    if depth_noise:
+        depth = depth + np.random.default_rng().normal(0.0, depth_noise, depth.shape)
+    return estimate_gun(
+        depth, np.asarray(meta["intrinsics"]), np.asarray(meta["camera_to_base"]), noise=depth_noise
+    )
 
 
 def adapt_to_estimate(
@@ -124,16 +132,24 @@ def adapt_to_estimate(
 
 
 def localized_replay(
-    sim: NeroSim, program: CodeProgram, layout: SceneLayout, output: Path, *, images: bool, movie: bool
+    sim: NeroSim,
+    program: CodeProgram,
+    layout: SceneLayout,
+    output: Path,
+    *,
+    images: bool,
+    movie: bool,
+    depth_noise: float = 0.0,
 ) -> dict:
     """Estimate the gun from the head RGB-D at the start, then replay the adapted program.
 
     The scene layout is ground truth for scoring only; the program is built from
     the estimate. An implausible estimate is reported and nothing is executed.
     """
-    estimate = localize_gun(sim, program)
+    estimate = localize_gun(sim, program, depth_noise)
     position_error, yaw_error = estimate.error(layout.gun_xy, layout.gun_yaw)
     localization = {
+        "depth_noise": depth_noise,
         "estimate": {
             "x": estimate.x,
             "y": estimate.y,
@@ -323,6 +339,12 @@ def main() -> None:
         help="Estimate the gun from the head RGB-D at the start and replay the program adapted to it",
     )
     parser.add_argument(
+        "--depth-noise",
+        type=float,
+        default=0.0,
+        help="Gaussian depth noise in metres added to the head frame before --localize",
+    )
+    parser.add_argument(
         "--require-success", action="store_true", help="Exit nonzero on a failed simulated task"
     )
     args = parser.parse_args()
@@ -348,7 +370,15 @@ def main() -> None:
                 "fk": fk_check(sim, program),
             }
         elif args.localize:
-            report = localized_replay(sim, program, layout, output, images=args.images, movie=args.video)
+            report = localized_replay(
+                sim,
+                program,
+                layout,
+                output,
+                images=args.images,
+                movie=args.video,
+                depth_noise=args.depth_noise,
+            )
         else:
             report = replay(sim, program, output, images=args.images, movie=args.video)
         report["layout"] = asdict(layout)

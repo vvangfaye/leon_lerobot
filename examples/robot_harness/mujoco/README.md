@@ -18,6 +18,13 @@ MUJOCO_GL=egl PYTHONPATH=examples/inference_platform UV_CACHE_DIR=/tmp/leon-uv-c
 
 `--program` 接受同一 Code Policy 格式的自定义七阶段轨迹。`--gun-offset DX DY` 以右臂基座坐标的米为单位改变初始物体位置，`--gun-yaw-offset DEG` 改变朝向。把固定 EP81 程序放到偏移场景可用作对照，程序本身会保留原来的目标。
 
+`SceneLayout` 有两个默认关闭的选项，已提交的偏移对比结果不受影响：
+
+- `gun_model="measured"`：按 EP81 头部画面量得的枪外形建模，手柄是从 48 mm 收细到 31 mm 的三段圆柱，枪头一侧更长，原点在离手柄自由端 75 mm 的抓取点。默认的 `"box"` 是 RGB-D 定位器和偏移对比评分用的 T 形碰撞模型。
+- `exclude_link5_link7=True`：官方模型的 link5 与 link7 网格在所有位姿下都重叠，求解器会报告一个最高 2.5 kN 的常驻接触；排除这一对可以去掉这个假象。
+
+`tests/test_pick_place_sim.py` 用这两个选项把 `plan_pick_place.py` 生成的程序放到真机测得的枪位姿上回放，验收标准与 `replay` 相同。
+
 ## 偏移适应
 
 `--gun-offset` 和 `--gun-yaw-offset` 只移动场景里的物体。把固定 EP81 程序放到偏移场景会失败：抓取位置不变，物体不在那里。`adapt_code_policy.py` 按新的物体位姿重新生成轨迹。接近、抓取、抬升按「演示物体位姿 → 新物体位姿」的刚体变换做任务空间变形；转运阶段把变形平滑释放回托盘轨迹；入槽、松夹和撤离保持 EP81 原关节。逆解的零空间锚定在 EP81 关节上，零偏移时逐点还原原程序。
@@ -36,6 +43,8 @@ MUJOCO_GL=egl PYTHONPATH=examples/inference_platform UV_CACHE_DIR=/tmp/leon-uv-c
 ```
 
 `replay --localize` 不需要预先给物体位姿：先从头部相机 RGB-D 估计筋膜枪位姿（`localize.py`，假设桌面和托盘是已知夹具），再据此生成并回放适配程序。场景布局只用于评分；估计结果和误差写在 `report.json` 的 `localization` 里，估计不可信时不执行。
+
+`--depth-noise SIGMA` 在定位前给头部深度图加上标准差为 SIGMA 米的噪声，用来检验定位器对真实传感器噪声的适应。定位器按噪声把高度带下限抬到三倍标准差以上，并且不低于枪顶高度的一半，避免噪声桌面点混进枪的点簇。
 
 `compare_offsets.py` 在同一批布局上比较固定 EP81、按真值位姿适配、按 RGB-D 定位适配三种方案，用同一套评分，结果写到 `outputs/robot_harness/mujoco/comparison/<时间>/summary.json`。
 
