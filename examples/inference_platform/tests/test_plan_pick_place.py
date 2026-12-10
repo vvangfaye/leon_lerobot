@@ -25,6 +25,7 @@ from plan_pick_place import (  # noqa: E402
     TABLE_Z,
     above_seed,
     grasp_frame,
+    lateral_program,
     main,
     plan,
     plan_from_survey,
@@ -285,3 +286,26 @@ def test_cli_lateral_shift_starts_from_the_actual_tool_position(program, planned
     # The wrist measurement is relative to the fingertips, so the tool moves by exactly that much.
     assert float(moved @ z7) * 1000 == pytest.approx(-4.5, abs=0.15)
     assert np.allclose(approach[-1, :7], np.array(json.loads(output.read_text())["segments"][1]["points"])[-1, :7], atol=1e-9)
+
+
+def test_lateral_program_stays_at_the_survey_height(program, planned, guns, tmp_path) -> None:
+    document, _ = planned
+    gun_demo, gun_live = guns
+    current = np.array(document["segments"][0]["points"])[-1].copy()
+    current[7] = 0.0636  # the measured jaw at the survey pose
+    z7 = grasp_frame(gun_live)[1][:2, 2]
+    z7 = z7 / np.linalg.norm(z7)
+    shifted = (gun_live[0] + 0.0045 * z7[0], gun_live[1] + 0.0045 * z7[1], gun_live[2])
+    moved, _ = lateral_program(program, gun_demo, shifted, current=current[:7], jaw_now=0.0636)
+    load_valid(moved, tmp_path / "lateral.json")
+
+    approach = np.array(moved["segments"][0]["points"])
+    assert len(approach) >= 2
+    # The move never leaves the survey height, so the handle stays measurable on both sides.
+    assert all(tool_centre(row)[2] > GUN_Z + SURVEY - 1e-6 for row in approach)
+    assert np.allclose(approach[-1, 7], 0.0636)
+    for segment in moved["segments"][1:]:
+        assert len(segment["points"]) == 1
+        assert np.allclose(segment["points"][0][:7], approach[-1, :7])
+    # The dummy release opens by 6 mm and stays within the jaw range.
+    assert moved["segments"][-1]["points"][0][7] == pytest.approx(0.0696)

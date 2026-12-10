@@ -71,6 +71,42 @@ uv run --no-sync python examples/robot_harness/drive_harness.py wait --seconds 3
 
 **失能注意**：NERO 关节失能后没有保持力，手臂会下落。收尾用 `drive_harness.py park`（先收拢到折叠位再失能），不要用「回到任务起点」后直接失能。
 
+### 自动驱动
+
+`auto_pick_place.py` 把上面的流程串成一个循环，只在两处停下来等人确认（闭合后的夹爪开度、入槽后的画面）。任何一步不满足条件就停在当时的位置，不继续。
+
+```bash
+# 1. 对准、下降、闭合。枪位姿可以直接给，也可以标两个点现场测
+PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
+  pick --workdir outputs/robot_harness/auto/<时间> --gun-pose X Y YAW_DEG
+
+# 2. 确认夹住之后：抬升、转运、入槽、松夹、撤离
+PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
+  carry --workdir outputs/robot_harness/auto/<时间>
+
+# 3. 确认入槽之后：提交完成确认
+PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
+  finish --workdir outputs/robot_harness/auto/<时间> --reason "枪在槽内，夹爪已松开并离开"
+
+# 4. 枪没完全进槽时：回到握把处夹住，竖直下压 N mm，再松开、撤离
+PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
+  press --workdir outputs/robot_harness/auto/<时间> --depth-mm 8
+
+# 机械臂已经停在握把旁时（上面这一步被挡住、停在松夹位置上方几毫米）：原地夹住再压
+PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
+  press --workdir outputs/robot_harness/auto/<时间> --depth-mm 8 --here
+
+# 把机械臂移到任务起点（头部相机能看全托盘）或移回托盘上方（撤离位置）
+PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
+  move --workdir outputs/robot_harness/auto/<时间> --to start   # 或 carried
+```
+
+- **对准**：在枪上方 4 cm 处量手柄相对两指中线的偏差，横移到偏差不超过 1 mm，每次横移按上一次实际走到的量加提前量。测量要求手柄两边都能看到；抓取高度上手柄的阴影会盖住一侧，所以不在那里量。
+- **下降**：竖直降到抓取高度，再用实测关节算横向误差，超过 1 mm 就再修正。
+- **闭合**：检查夹爪停住的开度（36–46 mm），不是这个范围就停。
+- **续接**：两次命令之间如果运行超时或被中止，`carry` 按实测关节判断最后完成的是哪一段，从下一段续跑。在放置位续跑时在实测位置松夹，再按规划的位移撤离。
+- **下压**：`press` 先回到松夹位置（夹爪保持松夹时的开度），到位才闭合；推不动就在推到的位置松开并撤离。机械臂走不到位，实际下压量会比指令少。
+
 Python 计算目标与机器人执行接口的分工参考 [Code as Policies](https://code-as-policies.github.io/)。可读轨迹代码和带观测证据的运行记录参考 [RoboHarness](https://github.com/BinceQu/RoboHarness)。需要适应部件位置变化时，可在相机和 TCP 标定后用 [ReKep](https://rekep-robot.github.io/) 的阶段几何约束表达抓取和槽位关系。
 
 ## VLA 与通用 Harness 接口

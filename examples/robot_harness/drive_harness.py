@@ -23,6 +23,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import numpy as np
+
 BASE = "http://127.0.0.1:7862"
 ROOT = Path(__file__).resolve().parents[2]
 PROGRAM = ROOT / "outputs/robot_harness/code_policy/body.json"
@@ -133,6 +135,24 @@ class Client:
         print("frames", pending["observation_id"], "->", directory, "state", [round(v, 5) for v in pending["state"]],
               "next", (pending.get("next_stage") or {}).get("phase"))
 
+    def arm_state(self, arm: str = "can1") -> np.ndarray:
+        """Measured joints and jaw opening of an arm, read from the device list."""
+        for item in self.call("GET", "/api/devices")["devices"]:
+            if item["id"] == arm:
+                sample = item["sample"]
+                return np.array(sample["joint_radians"] + [sample["gripper_m"]], dtype=float)
+        raise ValueError(f"arm {arm} is not in the device list")
+
+    def camera_frame(self, role: str, path: Path) -> Path:
+        """Save the current preview frame of the camera with this role."""
+        devices = self.call("GET", "/api/devices")
+        for item in devices["devices"]:
+            if item["kind"] == "camera" and item.get("role") == role:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(self.call("GET", f"/api/devices/frame?id={item['id']}&revision={devices['revision']}", raw=True))
+                return path
+        raise ValueError(f"camera {role} is not in the device list")
+
     def start(self, *, timeout: float = 120.0, duration: float = 600.0) -> bool:
         revision = self.call("GET", "/api/harness")["inference"]["revision"]
         digest = hashlib.sha256(PROGRAM.read_bytes()).hexdigest()
@@ -155,7 +175,10 @@ class Client:
             deadline = time.monotonic() + settle
             while time.monotonic() < deadline:
                 time.sleep(0.3)
-                if (self.harness() or {}).get("policy_chunks", 0) > index:
+                state = self.harness() or {}
+                if state.get("closed"):
+                    break
+                if state.get("policy_chunks", 0) > index:
                     print(phase, "accepted on attempt", attempt)
                     return True
             print(phase, "not executed after attempt", attempt, "(decision discarded or rejected)")

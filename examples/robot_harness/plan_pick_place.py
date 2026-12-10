@@ -50,6 +50,7 @@ SURVEY = 0.04  # height above the grasp where the fingers are checked
 OPEN = 0.065  # jaw while approaching
 SURVEY_JAW = 0.064  # jaw at the survey pose, so that the dummy release can open by 6 mm
 SURVEY_RELEASE = 0.070
+MAX_JAW = 0.07  # the widest opening the Code Policy accepts
 CLOSING_POINTS = 24
 
 
@@ -276,6 +277,7 @@ def plan_from_survey(
         document, summary, ik, info, segments,
         survey_joints_deg=np.degrees(q_survey).round(2).tolist(),
         lateral_mm=float(np.linalg.norm((p_f + survey * up - p_now)[:2]) * 1000),
+        lateral_points=len(lateral),
     )
 
 
@@ -294,6 +296,58 @@ def survey_program(document: dict, *, jaw: float = SURVEY_JAW, release: float = 
         row = released if phase in ("release", "retract") else hold
         segments.append({"phase": phase, "frames": [0, 0], "points": [row.tolist()]})
     return {**document, "source": {**document["source"], "survey_only": True}, "segments": segments}
+
+
+def shift_gun(gun_live: tuple[float, float, float], measured: np.ndarray, lateral_mm: float) -> np.ndarray:
+    """The gun pose whose planned grasp point lies ``lateral_mm`` from the measured tool position.
+
+    The wrist measurement is taken from the fingertips, so the shift is applied from where the tool
+    actually is. The arm tracks a planned pose to within a millimetre or two, and that error would
+    otherwise be added to the correction. Positive is towards the tool's +z finger, the left finger
+    in the wrist image.
+    """
+    gun = np.array(gun_live, dtype=float)
+    p_now, r_now = flange_pose(np.asarray(measured, dtype=float)[:7])
+    z7 = r_now[:2, 2] / np.linalg.norm(r_now[:2, 2])
+    p_f, r_f = grasp_frame(tuple(gun))
+    tool_now = p_now + r_now @ TOOL_CENTER
+    tool_f = p_f + r_f @ TOOL_CENTER
+    gun[:2] += lateral_mm / 1000.0 * z7 - (tool_f[:2] - tool_now[:2])
+    return gun
+
+
+def lateral_program(
+    program: CodeProgram,
+    gun_demo: tuple[float, float, float],
+    gun_live: tuple[float, float, float],
+    *,
+    current: np.ndarray,
+    jaw_now: float,
+    survey: float = SURVEY,
+    limits: np.ndarray | None = None,
+    table_z: float = TABLE_Z,
+    radius: float = RADIUS,
+    grasp_from_free: float = GRASP_FROM_FREE,
+) -> tuple[dict, dict]:
+    """Only the sideways correction at the survey height; every later phase holds still.
+
+    The approach of ``plan_from_survey`` is cut before its descent, so the arm stays where the
+    handle can be measured against the table on both sides. The sideways move also makes up the
+    small height error the arm stops with.
+    """
+    document, summary = plan_from_survey(
+        program, gun_demo, gun_live, current=current, jaw_now=jaw_now, open_jaw=jaw_now, survey=survey,
+        limits=limits, table_z=table_z, radius=radius, grasp_from_free=grasp_from_free,
+    )
+    approach = np.array(document["segments"][0]["points"], dtype=float)
+    lateral = approach[: summary["lateral_points"]]
+    release = min(MAX_JAW, jaw_now + 0.006)
+    if release - jaw_now <= 0.005:
+        raise ValueError("the jaws are too open for a dummy release")
+    document["segments"][0]["points"] = lateral.tolist()
+    held = survey_program(document, jaw=jaw_now, release=release)
+    summary["points"] = int(sum(len(segment["points"]) for segment in held["segments"]))
+    return held, summary
 
 
 def main() -> None:
@@ -325,15 +379,7 @@ def main() -> None:
     limits = checked_limits(JOINT_LIMITS)
     if args.from_survey is not None:
         measured = np.array(args.from_survey, dtype=float)
-        p_now, r_now = flange_pose(measured[:7])
-        z7 = r_now[:2, 2] / np.linalg.norm(r_now[:2, 2])
-        p_f, r_f = grasp_frame(tuple(gun_live))
-        tool_now = p_now + r_now @ TOOL_CENTER
-        tool_f = p_f + r_f @ TOOL_CENTER
-        # The wrist measurement is taken from the fingertips, so the shift is applied from where the
-        # tool actually is. The arm tracks a planned pose to within a millimetre or two, and that
-        # error would otherwise be added to the correction.
-        gun_live[:2] += args.lateral_mm / 1000.0 * z7 - (tool_f[:2] - tool_now[:2])
+        gun_live = shift_gun(gun_live, measured, args.lateral_mm)
         document, summary = plan_from_survey(
             program, gun_demo, tuple(gun_live), current=measured[:7], jaw_now=measured[7], open_jaw=args.open_jaw, limits=limits,
             survey=args.survey_height,

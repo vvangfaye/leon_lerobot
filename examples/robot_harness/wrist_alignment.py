@@ -37,6 +37,29 @@ class WristAlignment:
         """Offset at the fingertips' depth, in millimetres."""
         return self.offset_px / self.px_per_m * 1000.0
 
+    @property
+    def handle_width_px(self) -> float:
+        """Width of the handle's silhouette between the fingertips."""
+        return self.gap_px - self.left_gap_px - self.right_gap_px
+
+    @property
+    def both_edges_visible(self) -> bool:
+        """True when table shows on both sides of the handle.
+
+        At the grasp height the fingertips are level with the handle and its shadow fills the gap
+        to the finger on the far side from the light; the silhouette is then wider than the handle.
+        """
+        return self.left_gap_px > 4 and self.right_gap_px > 4
+
+    def offset_mm_by_handle(self, handle_width_m: float = 0.04) -> float:
+        """Offset in millimetres, scaled by the handle's own width in the same frame.
+
+        This needs no camera distance: the silhouette is as many pixels wide as the handle is
+        wide in metres, at the depth the silhouette is seen. Use it where
+        ``both_edges_visible`` holds, with the width the jaws close to on the handle.
+        """
+        return self.offset_px / (self.handle_width_px / handle_width_m) * 1000.0
+
     def offset_mm_at_depth(self, handle_depth: float, camera_distance: float = 0.2) -> float:
         """Offset of a handle whose axis is ``handle_depth`` metres below the fingertips."""
         return self.offset_mm * (camera_distance + handle_depth) / camera_distance
