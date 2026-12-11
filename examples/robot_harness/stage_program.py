@@ -26,6 +26,7 @@ HARNESS = Path(__file__).resolve().parent
 if str(HARNESS) not in sys.path:
     sys.path.insert(0, str(HARNESS))
 
+from residual_model import Budget, Geometry, validate_candidate  # noqa: E402
 from adapt_code_policy import flange_pose, smoothstep, solve_near  # noqa: E402
 
 MAX_JAW = 0.07
@@ -78,6 +79,7 @@ def continue_from(
     place_offset: float = 0.0,
     limits: np.ndarray | None = None,
     source: dict | None = None,
+    geometry: Geometry | None = None,
 ) -> tuple[dict, dict]:
     """Continue a planned program from the measured state (7 joints and the jaw).
 
@@ -166,6 +168,12 @@ def continue_from(
         },
         "segments": segments,
     }
+    if geometry is not None:
+        anchor = measured
+        for segment in segments:
+            rows = np.asarray(segment["points"])
+            validate_candidate(rows, rows, actual, geometry, Budget(anchor, anchor, segment["phase"]))
+            anchor = rows[-1]
     check(program, actual)
     summary = {
         "resume_at": resume_at,

@@ -6,10 +6,8 @@ import json
 import math
 import shutil
 import sys
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
@@ -48,10 +46,16 @@ class FakeArm:
         self.joints = reference.start[:7].copy()
         self.jaw = float(reference.start[7])
         self.deadband = math.radians(deadband_deg)
+        self.held = False
+        self.bias = np.zeros(7)
+        self.contact = None
         self.lag = lag  # the share of a move that is lost, on top of the deadband
         position, rotation = grasp_frame(gun)
         z7 = rotation[:2, 2] / np.linalg.norm(rotation[:2, 2])
         self.handle = (position + rotation @ TOOL_CENTER)[:2] + offset_mm / 1000.0 * z7
+        place = np.array(reference.segments[4].points[-1], dtype=float)  # the place phase's last point
+        position, rotation = flange_pose(place[:7])
+        self.slot = position + rotation @ TOOL_CENTER  # where the handle lies once the gun is in the tray
         self.moves: list[str] = []
         self.after: dict[str, list[np.ndarray]] = {}
 
@@ -66,17 +70,29 @@ class FakeArm:
         return float((self.handle - tool[:2]) @ z7) * 1000.0
 
     def holding(self) -> bool:
+        """The jaws can close on the handle: at the grasp height on the table, or where the gun lies in the tray."""
         tool, _ = self.tool()
-        return abs(self.offset_mm()) < 15.0 and tool[2] < TABLE_Z + RADIUS + 0.008
+        if abs(self.offset_mm()) < 15.0 and tool[2] < TABLE_Z + RADIUS + 0.008:
+            return True
+        return bool(np.linalg.norm(tool - self.slot) < 0.03)
 
     def execute(self, phase: str, rows: np.ndarray) -> None:
         self.moves.append(phase)
         for index in range(7):
             delta = rows[-1, index] - self.joints[index]
-            self.joints[index] += delta - math.copysign(min(abs(delta), self.deadband + self.lag * abs(delta)), delta)
+            gap=np.broadcast_to(self.deadband,(7,))[index] + self.lag * abs(delta)
+            self.joints[index] += delta - math.copysign(min(abs(delta),gap),delta)
+        self.joints += self.bias
+        if phase=="place" and self.contact:
+            self.joints+=np.radians({"foam":[0,-.58,.10,-.79,-.10,-.18,.59],
+                "rail":[0,-1.003,.319,-1.114,.181,-.347,1.47],"side":[1.1,0,0,0,0,0,0]}[self.contact])
         jaw = float(rows[-1, 7])
-        if phase == "grasp" and self.holding():
-            jaw = max(jaw, 0.0404)
+        if phase=="grasp" and jaw<self.jaw-.003 and self.holding():
+            self.held=True
+        if jaw> .045:
+            self.held=False
+        if self.held:
+            jaw=max(jaw,.0404)
         self.jaw = jaw
         self.after.setdefault(phase, []).append(np.r_[self.joints, self.jaw])
 
@@ -93,140 +109,155 @@ class FakeArm:
         return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
 
 
-class Fake:
-    def __init__(self, arm: FakeArm) -> None:
-        self.arm = arm
-        self.run_id: str | None = None
-        self.closed = True
-        self.chunks = 0
-        self.observation = 0
-        self.confirmations = 0
-        self.outcome: str | None = None
-        self.decisions: list[dict] = []
-        self.abort_at: str | None = None  # a phase whose in-position check fails, as on the real arm
+class Fake(drive_harness.Client):
+    """In-memory transport. Verification uses fresh servo ticks; events persist across runs."""
 
-    def publish(self) -> dict:
-        self.observation += 1
-        observation_id = f"obs-{self.observation}"
-        return {
-            "observation_id": observation_id,
-            "run_id": self.run_id,
-            "state": [*self.arm.joints.tolist(), self.arm.jaw],
-            "next_stage": {"phase": next_phase(self.chunks)},
-            "frames": {"observation.images.right": f"/api/harness/frame?observation_id={observation_id}&camera=observation.images.right"},
-        }
+    def __init__(self, arm: FakeArm):
+        self.arm=arm
+        self.run_id=None
+        self.closed=True
+        self.chunks=0
+        self.decisions=[]
+        self.histories={}
+        self.pending=None
+        self.abort_at=None
+        self.discard=False
+        self.lose_receipt=False
+        self.confirmations=0
+        self.outcome=None
+        self.visual_supported=True
 
+    def event(self, kind, **fields):
+        self.histories[self.run_id].append(dict(event=kind,run_id=self.run_id,**fields))
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args) -> None:
-        pass
+    def publish(self):
+        obs=f"{self.run_id}-{len(self.histories[self.run_id])}"
+        self.pending=dict(run_id=self.run_id,observation_id=obs,state=self.arm_state().tolist(),
+                          feedback_timestamps={"can1":time.monotonic()},next_stage={"phase":next_phase(self.chunks)})
+        self.event("observation",**{k:v for k,v in self.pending.items() if k!="run_id"})
 
-    def _send(self, payload, status: int = 200, content_type: str = "application/json") -> None:
-        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    def harness(self):
+        if self.run_id is None:
+            return None
+        return dict(run_id=self.run_id,program={"sha256":self.program.digest},policy_chunks=self.chunks,
+                    phase="finished" if self.closed else "awaiting_decision",closed=self.closed,
+                    pending=None if self.closed else self.pending,next_stage={"phase":next_phase(self.chunks)},
+                    task_outcome=self.outcome)
 
-    def do_GET(self) -> None:
-        fake: Fake = self.server.fake  # type: ignore[attr-defined]
-        url = urlparse(self.path)
-        if url.path == "/api/harness":
-            pending = None if fake.closed else fake.publish()
-            self._send({
-                "inference": {"revision": "revision-1"},
-                "harness": None if fake.run_id is None else {
-                    "run_id": fake.run_id, "phase": "finished" if fake.closed else "awaiting_decision",
-                    "closed": fake.closed, "outcome": fake.outcome, "policy_chunks": fake.chunks,
-                    "steps": fake.chunks, "pending": pending,
-                },
-            })
-        elif url.path == "/api/devices":
-            self._send({
-                "revision": "devices-1",
-                "devices": [
-                    {"id": "can1", "kind": "arm", "role": "right_follower", "sample": {
-                        "joint_radians": fake.arm.joints.tolist(), "gripper_m": fake.arm.jaw}},
-                    {"id": "cam-head", "kind": "camera", "role": "head"},
-                    {"id": "cam-right", "kind": "camera", "role": "right"},
-                    {"id": "cam-left", "kind": "camera", "role": "left"},
-                ],
-            })
-        elif url.path == "/api/harness/frame":
-            self._send(cv2.imencode(".jpg", fake.arm.wrist_frame())[1].tobytes(), content_type="image/jpeg")
+    def start_owned(self,digest,**kwargs):
+        self.program=CodeProgram.load(drive_harness.PROGRAM)
+        assert self.program.digest==digest
+        q=self.arm_state()
+        if max(abs(q[:7]-self.program.start[:7]))>math.radians(2) or abs(q[7]-self.program.start[7])>.005:
+            raise RuntimeError("start pose")
+        self.run_id=f"run{len(self.histories)+1}"
+        self.histories[self.run_id]=[]
+        self.chunks=self.confirmations=0
+        self.closed=False
+        self.outcome=None
+        self.event("start",program={"sha256":digest})
+        self.publish()
+        return self.run_id
+
+    def events_for(self,run_id):
+        events=list(self.histories[run_id])
+        if self.closed and run_id==self.run_id and events[-1]["event"]!="finish":
+            events.append(dict(event="finish",phase="done",run_id=run_id,reason="decision timeout"))
+        return events
+
+    def arm_state(self):
+        return np.r_[self.arm.joints,self.arm.jaw]
+
+    def save_frames(self,state,directory):
+        directory.mkdir(exist_ok=True,parents=True)
+        cv2.imwrite(str(directory/auto_pick_place.WRIST_FRAME),self.arm.wrist_frame())
+        (directory/"observation.json").write_text(json.dumps(state["pending"]))
+
+    def camera_frame(self,role,path):
+        cv2.imwrite(str(path),self.arm.wrist_frame())
+        return path
+
+    def post(self,path,body):
+        assert body["run_id"]==self.run_id and not self.closed
+        if path=="/api/harness/stop":
+            self.closed=True
+            self.event("finish",phase="stopped",reason="stop")
+            return {}
+        assert path=="/api/harness/decision" and body["observation_id"]==self.pending["observation_id"]
+        self.decisions.append(body)
+        if self.discard:
+            self.discard=False
+            self.event("decision_discarded",observation_id=body["observation_id"],reason="scene_changed")
+            self.publish()
+            return {}
+        if body["action"]=="finish":
+            self.confirmations+=1
+            if self.confirmations==2:
+                self.closed=True
+                self.outcome="success"
+                self.event("finish",phase="done",reason="confirmed")
+            else:
+                self.publish()
+            return {}
+        phase=next_phase(self.chunks)
+        assert all(body["evaluation"][k]==v for k,v in REQUIREMENTS[phase].items())
+        rows=self.program.segments[self.chunks].points.copy()
+        if phase=="release":
+            rows[:,:7]=self.arm.joints
+        self.event("code_stage_start",phase=phase)
+        logical=self.program.source.get('logical_phase',phase) if phase=='approach' else phase
+        self.arm.execute(logical,rows)
+        samples=[(i,self.arm_state()) for i in range(4)]
+        if phase==self.abort_at or not settled(samples,rows[-1],phase):
+            self.abort_at=None
+            self.closed=True
+            self.event("finish",phase="error",reason="目标位置到位超时，已中止")
         else:
-            self._send({}, 404)
+            self.event("code_stage_verified_position",phase=phase)
+            self.chunks+=1
+            self.publish()
+        if self.lose_receipt:
+            self.lose_receipt=False
+            raise ConnectionError("lost acknowledgement")
+        return {}
 
-    def do_POST(self) -> None:
-        fake: Fake = self.server.fake  # type: ignore[attr-defined]
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.path == "/api/harness/start":
-            program = CodeProgram.load(drive_harness.PROGRAM)
-            start = np.array(program.start, dtype=float)
-            if np.max(np.abs(fake.arm.joints - start[:7])) > math.radians(2) or abs(fake.arm.jaw - start[7]) > 0.005:
-                self._send({"error": "右臂未在此 Code Policy 的示教起点"}, 409)
-                return
-            fake.run_id, fake.closed, fake.chunks, fake.confirmations, fake.outcome = "run-1", False, 0, 0, None
-            self._send({"ok": True})
-        elif self.path == "/api/harness/stop":
-            fake.closed = True
-            self._send({"ok": True})
-        elif self.path == "/api/harness/decision":
-            program = CodeProgram.load(drive_harness.PROGRAM)
-            fake.decisions.append(body)
-            evaluation, action = body["evaluation"], body["action"]
-            phase = next_phase(fake.chunks)
-            if action == "run_code":
-                required = REQUIREMENTS[phase] if phase else {}
-                admitted = (
-                    evaluation["confidence"] >= 0.85
-                    and evaluation["failure"] == "none"
-                    and all(evaluation[key] == expected for key, expected in required.items())
-                )
-                if admitted:
-                    segment = program.segments[fake.chunks]
-                    fake.arm.execute(segment.phase, np.array(segment.points, dtype=float))
-                    if segment.phase == fake.abort_at:
-                        fake.closed, fake.abort_at = True, None
-                    else:
-                        fake.chunks += 1
-            elif action == "finish" and fake.chunks == len(program.segments):
-                fake.confirmations += 1
-                if fake.confirmations >= 2:
-                    fake.closed, fake.outcome = True, "success"
-            self._send({"accepted": True})
-        else:
-            self._send({}, 404)
+
+def settled(samples, goal, phase):
+    stable=0
+    last=None
+    stamp=None
+    for t,point in samples:
+        if t==stamp:
+            continue
+        near=np.max(abs(point[:7]-goal[:7]))<=math.radians(.8)
+        if phase in ("approach","release","retract"):
+            near=near and abs(point[7]-goal[7])<=.002
+        still=last is not None and max(abs(point[:7]-last[:7]))<=math.radians(.05)
+        stable=stable+1 if near and still else 0
+        if stable>=3:
+            return True
+        last,stamp=point,t
+    return False
 
 
 @pytest.fixture
-def serve(tmp_path, monkeypatch):
-    """A factory for a service and an arm whose handle is a given distance from the planned grasp point."""
-    monkeypatch.setattr(drive_harness, "PROGRAM", tmp_path / "body.json")
-    monkeypatch.setattr(drive_harness, "BACKUP", tmp_path / "body.ep81.json")
-    shutil.copy2(REFERENCE, tmp_path / "body.json")
-    reference = CodeProgram.load(REFERENCE)
-    gun = gun_frame(load_gun_poses()["live"])
-    servers = []
-
-    def start(offset_mm: float, **arm):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        server.fake = Fake(FakeArm(reference, gun, offset_mm, **arm))  # type: ignore[attr-defined]
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        servers.append(server)
-        return drive_harness.Client(f"http://127.0.0.1:{server.server_port}"), server.fake  # type: ignore[attr-defined]
-
-    try:
-        yield start, gun
-    finally:
-        for server in servers:
-            server.shutdown()
-            server.server_close()
+def serve(tmp_path,monkeypatch):
+    monkeypatch.setattr(drive_harness,"PROGRAM",tmp_path/"body.json")
+    monkeypatch.setattr(drive_harness,"BACKUP",tmp_path/"body.ep81.json")
+    shutil.copy2(REFERENCE,tmp_path/"body.json")
+    reference=CodeProgram.load(REFERENCE)
+    gun=gun_frame(load_gun_poses()["live"])
+    def start(offset_mm,**kwargs):
+        fake=Fake(FakeArm(reference,gun,offset_mm,**kwargs))
+        return fake,fake
+    return start,gun
 
 
-def driver(client, tmp_path) -> PickPlace:
-    return PickPlace(client, tmp_path / "work", settle=0.0)
+def driver(client,tmp_path):
+    return PickPlace(client,tmp_path/"work",settle=0.,geometry=auto_pick_place.Geometry(-.3),
+                     device_limits=auto_pick_place.JOINT_LIMITS,
+                     phase_facts=lambda o:{k:v for k,v in drive_harness.EVALUATION["approach"].items()},
+                     visual=lambda o:auto_pick_place.VisualCue(o.observation_id,client.visual_supported,True))
 
 
 def test_handle_offset_on_the_stored_survey_frames() -> None:
@@ -249,7 +280,7 @@ def test_sideways_error_is_measured_from_the_commanded_tool() -> None:
     assert sideways_error(moved, joints) == pytest.approx(3.0, abs=0.1)
 
 
-def test_pick_centres_the_handle_closes_and_carries(serve, tmp_path) -> None:
+def test_pick_centres_the_handle_closes_and_carries(serve, tmp_path, monkeypatch) -> None:
     start, gun = serve
     client, fake = start(-6.0)
     session = driver(client, tmp_path).pick(gun)
@@ -260,9 +291,23 @@ def test_pick_centres_the_handle_closes_and_carries(serve, tmp_path) -> None:
     assert fake.arm.moves[-1] == "grasp"
     assert fake.decisions[-1]["action"] == "run_code"
 
-    session = driver(client, tmp_path).carry()
+    auto = driver(client, tmp_path)
+    execute = auto.execute
+    executed = []
+
+    def record_phase(phase, **kwargs):
+        executed.append(phase)
+        return execute(phase, **kwargs)
+
+    monkeypatch.setattr(auto, "execute", record_phase)
+    session = auto.carry()
     assert session["stage"] == "carried"
     assert fake.arm.moves[-5:] == ["lift", "transfer", "place", "release", "retract"]
+    assert executed.count("place") == 1
+    place_entries = [step for step in session["history"] if step["phase"] == "place"]
+    assert len(place_entries) == 1
+    assert place_entries[0]["run_id"] == session["original_place"]["run_id"]
+    assert place_entries[0]["observation_id"] == session["original_place"]["observation_id"]
     assert fake.arm.jaw == pytest.approx(0.060)
 
     session = driver(client, tmp_path).finish("the gun is in the tray")
@@ -325,48 +370,20 @@ def test_carry_continues_from_the_measured_state_when_the_run_ended(serve, tmp_p
     assert fake.arm.moves[-5:] == ["lift", "transfer", "place", "release", "retract"]
 
 
-def test_carry_resumes_after_the_phase_an_aborted_run_ended_with(serve, tmp_path) -> None:
-    start, gun = serve
-    client, fake = start(-6.0)
-    session = driver(client, tmp_path).pick(gun)
-    planned = {row["phase"]: np.array(row["points"], dtype=float) for row in session["document"]["segments"]}
-    for phase in ("lift", "transfer"):
-        fake.arm.execute(phase, planned[phase])
-    fake.closed = True  # the harness aborted the run at the transfer's in-position check
-
-    session = driver(client, tmp_path).carry()
-    assert session["stage"] == "carried"
-    program = json.loads((tmp_path / "body.json").read_text())
-    assert program["source"]["resume_at"] == "place"
-    assert fake.arm.moves[-3:] == ["place", "release", "retract"]
-    assert fake.arm.jaw == pytest.approx(0.060)
-
-
-def test_carry_releases_from_where_an_aborted_place_left_the_arm(serve, tmp_path) -> None:
-    start, gun = serve
-    client, fake = start(-6.0)
-    session = driver(client, tmp_path).pick(gun)
-    planned = {row["phase"]: np.array(row["points"], dtype=float) for row in session["document"]["segments"]}
-    for phase in ("lift", "transfer", "place"):
-        fake.arm.execute(phase, planned[phase])
-    fake.arm.joints[3] += math.radians(0.9)  # the arm stopped short of the place pose
-    fake.closed = True  # the harness aborted the run at the place's in-position check
-    before = fake.arm.joints.copy()
-
-    session = driver(client, tmp_path).carry()
-    assert session["stage"] == "carried"
-    program = json.loads((tmp_path / "body.json").read_text())
-    assert program["source"]["resume_at"] == "release"
-    release = np.array(next(row for row in program["segments"] if row["phase"] == "release")["points"])
-    assert np.allclose(release[0, :7], before)  # the jaws open where the arm is, not where it was asked to be
-    assert fake.arm.jaw == pytest.approx(0.060)
-    # The retract moves as the planned retract would have from the planned place pose.
-    retract = np.array(next(row for row in program["segments"] if row["phase"] == "retract")["points"])
-    moved = flange_pose(retract[-1, :7])[0] - flange_pose(before)[0]
-    expected = flange_pose(planned["retract"][-1, :7])[0] - flange_pose(planned["place"][-1, :7])[0]
-    assert np.allclose(moved, expected, atol=2e-4)
-    # The stand-in arm stops short of every joint move, so it ends a few millimetres off the program.
-    assert np.allclose(flange_pose(fake.arm.joints)[0] - flange_pose(before)[0], expected, atol=5e-3)
+@pytest.mark.parametrize("phase",["transfer","place"])
+def test_carry_aborted_phase_is_never_skipped(serve,tmp_path,phase):
+    start,gun=serve
+    client,fake=start(-6.)
+    auto=driver(client,tmp_path)
+    session=auto.pick(gun)
+    fake.abort_at=phase
+    with pytest.raises(drive_harness.StageError,match="stage_timeout"):
+        auto.carry()
+    old=len(fake.arm.moves)
+    with pytest.raises(drive_harness.StageError,match="stage_timeout"):
+        driver(client,tmp_path).carry()
+    assert len(fake.arm.moves)==old and "release" not in fake.arm.moves
+    assert auto.load()["placement_run_id"]==session["placement_run_id"]
 
 
 def test_carry_refuses_to_continue_from_an_unknown_pose(serve, tmp_path) -> None:
@@ -375,86 +392,55 @@ def test_carry_refuses_to_continue_from_an_unknown_pose(serve, tmp_path) -> None
     driver(client, tmp_path).pick(gun)
     fake.arm.joints[0] += math.radians(3.0)
     fake.closed = True
-    with pytest.raises(RuntimeError, match="end of any planned phase"):
+    with pytest.raises(RuntimeError, match="disagrees with verified phase"):
         driver(client, tmp_path).carry()
 
 
-def test_press_pushes_the_handle_down_from_where_it_was_released(serve, tmp_path, monkeypatch) -> None:
-    start, gun = serve
-    client, fake = start(-6.0)
-    auto = driver(client, tmp_path)
+def test_press_measures_at_place_not_after_retract(serve,tmp_path):
+    start,gun=serve
+    client,fake=start(-6.)
+    auto=driver(client,tmp_path)
     auto.pick(gun)
-    session = auto.carry()
-    before = fake.arm.joints.copy()
-    monkeypatch.setattr(auto_pick_place, "phase_end_state", lambda run_id, phase: fake.arm.after[phase][-1])
-    released = fake.arm.after["place"][-1]
-
-    session = auto.press(8.0)
-    assert session["stage"] == "carried"
-    assert 4.0 <= session["pressed_mm"] <= 8.0  # what the arm actually pushed; the stand-in stops short
-    # The push was followed by a run of its own that lets go and goes back up.
-    program = json.loads((tmp_path / "body.json").read_text())
-    assert program["source"]["resume_at"] == "release"
-    pushed = fake.arm.after["place"][-1]  # where the push ended and the jaws opened
-    assert flange_pose(pushed[:7])[0][2] == pytest.approx(flange_pose(released[:7])[0][2] - 0.008, abs=4e-3)
-    assert fake.arm.moves[-7:] == list(PHASES)
-    assert fake.arm.jaw == pytest.approx(0.060)
-    # The arm makes the planned retract from where the push ended, so it is above the pushed pose
-    # but not as high as it was before the press.
-    assert flange_pose(pushed[:7])[0][2] < flange_pose(fake.arm.joints)[0][2] < flange_pose(before)[0][2]
+    carried=auto.carry()
+    with pytest.raises(drive_harness.StageError,match="height, alignment or support"):
+        auto.press(2.)
+    session=auto.load()
+    z=lambda key:auto_pick_place.tool_centre(session[key]["measured"])[2]
+    assert session["pressed_mm"]==pytest.approx(1000*(z("before_push")-z("after_push")))
+    assert session["pressed_mm"]!=pytest.approx(2.)
+    assert session['stage']=='release_pending' and fake.arm.held
+    assert 'after_retract' not in session and 'after_release' not in session
+    assert session["placement_run_id"]==carried["placement_run_id"]
 
 
-def test_press_repeats_the_way_down_until_the_tool_is_at_the_release_pose(serve, tmp_path, monkeypatch) -> None:
-    start, gun = serve
-    client, fake = start(-6.0)
-    auto = driver(client, tmp_path)
+@pytest.mark.parametrize("deadband,lag",[(.2,.15),(.6,.5)])
+def test_press_never_regrips_after_failed_approach(serve,tmp_path,deadband,lag):
+    start,gun=serve
+    client,fake=start(-6.)
+    auto=driver(client,tmp_path)
     auto.pick(gun)
-    session = auto.carry()
-    fake.arm.lag = 0.15  # from here on the arm also loses a share of every move
-    monkeypatch.setattr(auto_pick_place, "phase_end_state", lambda run_id, phase: fake.arm.after[phase][-1])
-    released = fake.arm.after["place"][-1]
-    approaches = fake.arm.moves.count("approach")
-
-    session = auto.press(8.0)
-    assert session["stage"] == "carried"
-    assert fake.arm.moves.count("approach") - approaches >= 2  # the first way down stopped short
-    # The last approach is the hold of the release run; the one before it came down to the handle.
-    assert np.max(np.abs(fake.arm.after["approach"][-2][:7] - released[:7])) <= math.radians(0.5)
+    auto.carry()
+    fake.arm.deadband,fake.arm.lag=math.radians(deadband),lag
+    grasps=fake.arm.moves.count("grasp")
+    with pytest.raises(drive_harness.StageError,match="stage_timeout"):
+        auto.press(8.)
+    assert fake.arm.moves.count("grasp")==grasps and fake.arm.moves[-1]=="approach"
 
 
-def test_press_does_not_close_when_the_tool_cannot_get_back(serve, tmp_path, monkeypatch) -> None:
-    start, gun = serve
-    client, fake = start(-6.0)
-    auto = driver(client, tmp_path)
+def test_timeout_has_no_verified_push_endpoint_or_automatic_open(serve,tmp_path):
+    start,gun=serve
+    client,fake=start(-6.)
+    auto=driver(client,tmp_path)
     auto.pick(gun)
-    session = auto.carry()
-    # From here on the arm stops short of every move by more than the press tolerates.
-    fake.arm.deadband, fake.arm.lag = math.radians(0.6), 0.5
-    monkeypatch.setattr(auto_pick_place, "phase_end_state", lambda run_id, phase: fake.arm.after[phase][-1])
-    grasps = fake.arm.moves.count("grasp")
-    with pytest.raises(RuntimeError, match="where the handle was released"):
-        auto.press(8.0)
-    assert fake.arm.moves.count("grasp") == grasps
-    assert fake.arm.jaw == pytest.approx(0.060)  # the jaws stay at the opening they were released at
-
-
-def test_press_lets_go_where_the_arm_is_when_the_push_stops_short(serve, tmp_path, monkeypatch) -> None:
-    start, gun = serve
-    client, fake = start(-6.0)
-    auto = driver(client, tmp_path)
-    auto.pick(gun)
-    session = auto.carry()
-    monkeypatch.setattr(auto_pick_place, "phase_end_state", lambda run_id, phase: fake.arm.after[phase][-1])
-    fake.abort_at = "place"  # the gun reached the bottom of its slot before the push ended
-
-    session = auto.press(8.0)
-    assert session["stage"] == "carried"
-    assert 4.0 <= session["pressed_mm"] <= 8.0  # what the arm actually pushed; the stand-in stops short
-    assert "the push moved the handle" in session["note"]
-    assert fake.arm.moves[-7:] == list(PHASES)  # a fresh run that holds, lets go and goes back up
-    assert fake.arm.jaw == pytest.approx(0.060)
-    pressed = fake.arm.after["place"][-1]  # where the release run held the arm: at the bottom of the push
-    assert flange_pose(fake.arm.joints)[0][2] > flange_pose(pressed[:7])[0][2]  # and it went back up from there
+    auto.carry()
+    fake.abort_at="place"
+    with pytest.raises(drive_harness.StageError,match="stage_timeout"):
+        auto.press(2.)
+    session=auto.load()
+    assert session["stage"]=="push_unverified"
+    assert "after_push" not in session and "pressed_mm" not in session
+    assert fake.arm.moves[-1]=="place" and fake.arm.held
+    assert session["reserved_m"]==.002
 
 
 def test_go_start_moves_to_the_reference_start_and_stops_the_run(serve, tmp_path) -> None:
@@ -469,14 +455,289 @@ def test_go_start_moves_to_the_reference_start_and_stops_the_run(serve, tmp_path
     assert fake.arm.moves == ["approach"]  # the move only; the holds stay unexecuted
 
 
-def test_finish_holds_the_pose_when_the_run_ended(serve, tmp_path) -> None:
+def test_let_go_without_release_boundary_preserves_grip(serve, tmp_path) -> None:
+    start, gun = serve
+    client, fake = start(-6.0)
+    auto = driver(client, tmp_path)
+    auto.pick(gun)
+    auto.carry()
+    fake.arm.jaw = 0.042  # the jaws closed on the handle again
+    before = fake.arm.joints.copy()
+    with pytest.raises(drive_harness.StageError,match="no verified release boundary"):
+        auto.let_go()
+    assert np.array_equal(fake.arm.joints,before)
+
+
+def test_press_point_pushes_the_closed_jaws_down_onto_a_point(serve, tmp_path) -> None:
+    start, gun = serve
+    client, fake = start(-6.0)
+    auto = driver(client, tmp_path)
+    auto.pick(gun)
+    session = auto.carry()
+    before = fake.arm.joints.copy()
+    slot = fake.arm.slot  # the tool position at the end of the place phase
+
+    session = auto.press_point((float(slot[0]), float(slot[1]), float(slot[2])), 10.0)
+    assert session["stage"] == "carried"
+    assert fake.arm.moves[-4:] == ['place','unload','release','retract']
+    observations=[session[k] for k in ('before_push','after_push','after_unload','after_release','after_retract')]
+    assert all(a['stamp']<b['stamp'] for a,b in zip(observations,observations[1:]))
+    assert all(.017<=step['measured'][7]<=.023 for step in observations[:3])
+    assert session['pressed_mm']==pytest.approx(1000*(auto_pick_place.tool_centre(observations[0]['measured'])[2]-auto_pick_place.tool_centre(observations[1]['measured'])[2]))
+    assert fake.arm.jaw == pytest.approx(0.060)
+    # The pad came down onto the point and the arm went back up from there.
+    assert flange_pose(fake.arm.joints)[0][2] > flange_pose(before)[0][2] - 0.02
+
+
+def test_press_point_refuses_when_the_arm_is_away_from_the_point(serve, tmp_path) -> None:
+    start, gun = serve
+    client, fake = start(-6.0)
+    auto = driver(client, tmp_path)
+    auto.pick(gun)
+    auto.carry()
+    fake.arm.joints[0] += 0.2
+    with pytest.raises(RuntimeError, match="not next to the point"):
+        auto.press_point((0.1, 0.1, 0.05), 10.0)
+
+
+def test_step_moves_the_tool_by_the_offset_and_keeps_its_orientation(serve, tmp_path) -> None:
+    start, gun = serve
+    client, fake = start(-6.0)
+    auto = driver(client, tmp_path)
+    auto.pick(gun)
+    auto.carry()
+    before = auto_pick_place.tool_centre(fake.arm.joints)
+    turn = flange_pose(fake.arm.joints)[1]
+
+    step = auto.step((0.0, -15.0, 5.0), frames=False)
+
+    # The program ends at the offset, with the orientation it started with; the stand-in arm settles short of it.
+    document = json.loads((tmp_path / "work" / "move.json").read_text())
+    commanded = np.asarray(document["segments"][0]["points"][-1], dtype=float)
+    assert np.allclose(auto_pick_place.tool_centre(commanded[:7]) - before, [0.0, -0.015, 0.005], atol=2e-4)
+    assert np.allclose(flange_pose(commanded[:7])[1], turn, atol=1e-4)  # the stand-in settles a hair off its last command
+    assert np.linalg.norm(auto_pick_place.tool_centre(fake.arm.joints) - auto_pick_place.tool_centre(commanded[:7])) < 0.005
+    assert fake.arm.jaw == pytest.approx(step["measured"][7])
+
+    # A tilt leans the fingers about the jaw axis and leaves the tool where the offset puts it,
+    # measured from where the arm has settled.
+    settled = auto_pick_place.tool_centre(fake.arm.joints)
+    settled_turn = flange_pose(fake.arm.joints)[1]
+    auto.step((0.0, -15.0, 0.0), tilt_deg=-5.0, frames=False)
+    document = json.loads((tmp_path / "work" / "move.json").read_text())
+    tilted = np.asarray(document["segments"][0]["points"][-1], dtype=float)
+    assert np.allclose(auto_pick_place.tool_centre(tilted[:7]) - settled, [0.0, -0.015, 0.0], atol=2e-4)
+    lean = flange_pose(tilted[:7])[1][:, 0]
+    assert math.degrees(math.acos(float(np.clip(lean @ settled_turn[:, 0], -1.0, 1.0)))) == pytest.approx(5.0, abs=0.01)
+    assert np.allclose(flange_pose(tilted[:7])[1][:, 2], settled_turn[:, 2], atol=1e-3)  # the jaw axis has not moved
+
+
+def test_pad_program_leans_the_fingers_by_the_tilt() -> None:
+    state = np.array([0.67, 1.10, 0.21, 0.61, -0.27, -0.51, 1.43, 0.06])
+    tool = auto_pick_place.tool_centre(state)
+    point = np.array([tool[0], tool[1], tool[2] - auto_pick_place.FINGERTIP_BEYOND_TOOL - 0.012])
+    limits = auto_pick_place.checked_limits(auto_pick_place.JOINT_LIMITS)
+
+    rows = np.asarray(auto_pick_place.pad_program(state, point, 0.012, limits, tilt_deg=-5.0)["segments"][0]["points"])
+
+    assert rows[-1, 7] == pytest.approx(auto_pick_place.PAD_JAW)
+    rotation=flange_pose(rows[-1,:7])[1]
+    offsets=auto_pick_place.fingertip_offsets(rows[-1,7],.005) @ rotation.T
+    edge=offsets[np.isclose(offsets[:,2],offsets[:,2].min(),atol=1e-5)].mean(0)
+    assert np.allclose(auto_pick_place.tool_centre(rows[-1,:7])+edge,point+[0,0,.012],atol=2e-4)
+    fingers = flange_pose(rows[-1, :7])[1][:, 0]
+    assert math.degrees(math.acos(-fingers[2])) == pytest.approx(5.0, abs=0.01)
+
+
+def test_push_fell_short_measures_how_far_the_tool_ended_above_the_command() -> None:
+    state = np.array([0.67, 1.10, 0.21, 0.61, -0.27, -0.51, 1.43, 0.02])
+    commanded = state.copy()
+    commanded[3] += math.radians(1.5)  # the commanded end is lower than where the arm stopped
+    expected = (auto_pick_place.tool_centre(state)[2] - auto_pick_place.tool_centre(commanded)[2]) * 1000.0
+    assert expected > auto_pick_place.CONTACT_MM
+    assert auto_pick_place.push_fell_short(state, commanded) == pytest.approx(expected)
+    assert auto_pick_place.push_fell_short(state, state) == pytest.approx(0.0)
+
+
+def test_finish_keeps_closed_run_immutable(serve, tmp_path) -> None:
     start, gun = serve
     client, fake = start(-6.0)
     driver(client, tmp_path).pick(gun)
     driver(client, tmp_path).carry()
     fake.closed = True
-    session = driver(client, tmp_path).finish("the gun is in the tray")
-    assert session["outcome"] == "success"
-    # the hold run opened the jaws once, in place, and the arm did not move
-    assert fake.arm.moves[-7:] == ["approach", "grasp", "lift", "transfer", "place", "release", "retract"]
-    assert fake.arm.jaw == pytest.approx(0.066)  # 6 mm wider than the 60 mm the carry left
+    moves=list(fake.arm.moves)
+    with pytest.raises(drive_harness.StageError,match="already closed"):
+        driver(client,tmp_path).finish("the gun is in the tray")
+    assert fake.arm.moves==moves
+
+
+@pytest.mark.parametrize("degrees,expected",[(.799,True),(.800,True),(.801,False)])
+def test_platform_tracking_threshold(degrees,expected):
+    goal=np.zeros(8)
+    q=goal.copy()
+    q[3]=math.radians(degrees)
+    assert settled([(i,q) for i in range(4)],goal,"place")==expected
+
+
+@pytest.mark.parametrize("increment,expected",[(.0499,True),(.05,True),(.0501,False)])
+def test_three_distinct_stable_feedback_intervals(increment,expected):
+    q=np.zeros(8)
+    step=np.r_[math.radians(increment),np.zeros(7)]
+    samples=[(i,q+(i%2)*step) for i in range(4)]
+    assert settled(samples,q,"place")==expected
+    assert not settled([(1,q)]*8,q,"place")
+    assert not settled(samples[:3],q,"place")
+
+
+def test_residual_depends_on_direction_and_load(serve):
+    start,_=serve
+    arm=start(0.)[0].arm
+    initial=arm.joints.copy()
+    arm.deadband=np.radians([.13,.1,.15,.41,.18,.13,.33])
+    arm.bias[1]=math.radians(.32)
+    for sign in (1,-1):
+        goal=initial+sign*.03
+        arm.execute("transfer",np.array([np.r_[goal,.04]]))
+        err=np.degrees(arm.joints-goal)
+        assert err[1]>0
+        assert err[3]==pytest.approx(-sign*.41) and err[6]==pytest.approx(-sign*.33)
+
+
+def test_discard_and_lost_ack_are_reconciled_before_replay(serve,tmp_path):
+    start,gun=serve
+    client,_=start(-6.)
+    auto=driver(client,tmp_path)
+    auto.pick(gun)
+    client.discard=client.lose_receipt=True
+    session=auto.carry()
+    assert session["stage"]=="carried"
+    assert client.arm.moves.count("lift")==1
+    assert len({d["observation_id"] for d in client.decisions})==len(client.decisions)
+
+
+def test_bound_release_discard_needs_fresh_evidence(serve,tmp_path):
+    start,gun=serve
+    client,_=start(-6.)
+    auto=driver(client,tmp_path)
+    auto.pick(gun)
+    client.visual_supported=False
+    with pytest.raises(drive_harness.StageError,match="support"):
+        auto.carry()
+    client.visual_supported=True
+    client.discard=True
+    with pytest.raises(drive_harness.StageError,match="scene_changed"):
+        auto.let_go()
+    assert client.arm.moves[-1]=="place" and client.arm.held
+    auto.let_go()
+    assert client.arm.moves.count("release")==1
+
+
+def test_retract_failure_never_reopens(serve,tmp_path):
+    start,gun=serve
+    client,_=start(-6.)
+    auto=driver(client,tmp_path)
+    auto.pick(gun)
+    client.abort_at="retract"
+    for _ in range(2):
+        with pytest.raises(drive_harness.StageError,match="retract_failed"):
+            auto.carry()
+    assert auto.load()["stage"]=="released"
+    assert client.arm.moves.count("release")==1
+
+
+def test_foreign_or_modified_session_cannot_continue(serve,tmp_path,monkeypatch):
+    start,gun=serve
+    client,_=start(-6.)
+    auto=driver(client,tmp_path)
+    session=auto.pick(gun)
+    other=driver(client,tmp_path/"foreign")
+    decisions = list(client.decisions)
+    run_id = client.run_id
+    with monkeypatch.context() as m:
+        def unexpected_state_read():
+            pytest.fail("read measured joints before rejecting a foreign run")
+        m.setattr(client, "arm_state", unexpected_state_read)
+        with pytest.raises(drive_harness.StageError,match="foreign_open_run"):
+            other.run(session["document"],(),"foreign")
+    assert not list(other.workdir.iterdir())
+    assert client.run_id == run_id and not client.closed
+    assert client.decisions == decisions
+    session["document"]["source"]["method"]="a different program"
+    auto.save(session)
+    with pytest.raises(drive_harness.StageError,match="original_program_changed"):
+        auto.carry()
+    assert client.arm.moves[-1]=="grasp" and not client.closed
+
+
+def test_release_holds_real_width_and_every_retract_row_is_base_vertical(serve,tmp_path):
+    start,gun=serve
+    client,_=start(0.)
+    auto=driver(client,tmp_path)
+    doc=auto.pick(gun)["document"]
+    q=np.array(doc["segments"][4]["points"][-1])
+    q[7]=.020268
+    program=auto_pick_place.release_program(doc,q,auto.limits,straight_up=True)
+    for segment in program["segments"][:5]:
+        np.testing.assert_array_equal(segment["points"],[q])
+    start_tcp=auto_pick_place.tool_centre(q)
+    deltas=np.array([auto_pick_place.tool_centre(row)-start_tcp for row in program["segments"][-1]["points"]])
+    assert np.max(abs(deltas[:,:2]))<.0002 and (np.diff(deltas[:,2])>0).all()
+
+
+def test_shorten_ik_failure_and_protect_zero_travel(monkeypatch):
+    q=np.array([.67,1.1,.21,.61,-.27,-.51,1.43])
+    p,r=flange_pose(q)
+    def limited(seed,point,rot,limits,start):
+        if point[2]-p[2]>.007:
+            raise ValueError("unreachable")
+        return solve_near(seed,point,rot,limits,start)
+    monkeypatch.setattr(auto_pick_place,"solve_near",limited)
+    rows=auto_pick_place.rise_rows(q,[0,0,.01],r,.02,auto_pick_place.JOINT_LIMITS)
+    assert .005<auto_pick_place.tool_centre(rows[-1])[2]-auto_pick_place.tool_centre(q)[2]<.007
+    with pytest.raises(ValueError,match="insufficient"):
+        auto_pick_place.rise_rows(q,np.zeros(3),r,.02,auto_pick_place.JOINT_LIMITS)
+
+
+def test_rotation_preserves_named_tool_axis():
+    for j,axis in enumerate("xyz"):
+        expected=np.eye(3)[:,j]
+        rot=auto_pick_place.turn(axis,12)
+        np.testing.assert_allclose(rot@expected,expected)
+        assert not np.allclose(rot,np.eye(3))
+    with pytest.raises(ValueError):
+        auto_pick_place.turn("x",np.nan)
+
+
+@pytest.mark.parametrize("contact",["rail","side","foam"])
+def test_pad_resistance_does_not_continue_or_open_under_load(serve,tmp_path,contact):
+    start,gun=serve
+    client,_=start(-6.)
+    auto=driver(client,tmp_path)
+    auto.pick(gun)
+    auto.carry()
+    client.arm.contact=contact
+    released=client.arm.moves.count("release")
+    try:
+        session=auto.press_point(tuple(client.arm.slot),8)
+    except drive_harness.StageError:
+        session=auto.load()
+    steps=[r for r in session["history"] if "before_push" in r]
+    assert len(steps)<=1
+    if client.arm.moves.count("release")>released:
+        assert session["after_unload"]["measured"][7]==pytest.approx(.02)
+        assert session["after_unload"]["stamp"]<session["after_release"]["stamp"]
+    else:
+        assert client.arm.jaw==pytest.approx(.02)
+
+
+def test_pad_refuses_unknown_or_incompatible_phase_facts(serve,tmp_path):
+    start,gun=serve
+    client,_=start(0.)
+    auto=driver(client,tmp_path)
+    auto.pick(gun)
+    auto.carry()
+    moves=list(client.arm.moves)
+    auto.phase_facts=lambda o:dict(drive_harness.EVALUATION["approach"],in_target=True)
+    with pytest.raises(drive_harness.StageError,match="incompatible"):
+        auto.press_point(tuple(client.arm.slot),8)
+    assert client.arm.moves==moves

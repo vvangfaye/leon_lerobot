@@ -73,39 +73,20 @@ uv run --no-sync python examples/robot_harness/drive_harness.py wait --seconds 3
 
 ### 自动驱动
 
-`auto_pick_place.py` 把上面的流程串成一个循环，只在两处停下来等人确认（闭合后的夹爪开度、入槽后的画面）。任何一步不满足条件就停在当时的位置，不继续。
+每次取放使用独立工作目录。现场授权后，`pick` 在闭合后暂停，`carry` 在放置后核对支撑证据，`finish` 需要现场确认枪在匹配槽内、夹爪已经撤离。原运行结束时保留其实际结果。恢复时同时核对原始程序 SHA-256、运行 ID、按顺序验证过的阶段、实测姿态及开度。仅有接近目标的关节位置不足以恢复动作。
 
-```bash
-# 1. 对准、下降、闭合。枪位姿可以直接给，也可以标两个点现场测
-PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
-  pick --workdir outputs/robot_harness/auto/<时间> --gun-pose X Y YAW_DEG
+| 模块或选项 | 行为和单位 |
+|---|---|
+| `residual_model.py` | 以 rad 表示名义关节目标、实际下发目标及观测值。按 J2 姿态组和负载估计偏置，以末段方向估计欠走，微动和短反向进入死区。|
+| `--feedforward off/endpoint_offset/preload_return` | 默认关闭。仅整形自由空间转运，分别用于平滑修改末点，或先预加载再回到名义末点。单轴上限 0.20°，TCP 位移与同段视觉提前量共享 2 mm 预算。无法通过区间认证时拒绝整段。|
+| `--safety-config` | JSON 提供 `device_limits_rad`（7×2）、`geometry.table_z`、`geometry.boxes`（托盘实心边框的低、高 XYZ）、`link_radius`、`pad_half_width`、`clearance_m`（均在 geometry 内，单位 m）。坐标相对机械臂基座。可提供 `visual_lead_m`、`max_intrusion_m` 和带质量标签的 `residual_samples`。真实几何、设备限位和反馈误差区间需要独立复核。|
+| `seating.py`、`press` | 手柄有效开度 36–46 mm。从实测 TCP 保持 XY 和工具姿态，每次最多向下 2 mm。每步在平台 `place` 前后绑定观测，仅在自由推进且仍有预算时继续。高度、横向、姿态、支撑及夹持状态同时满足才允许松夹。|
+| `press-point` | 空夹压板目标 20 mm，有效窗口 17–23 mm。`--height-mm` 默认 **20 mm**，指旋转后两指最低边到指定表面的接近间隙。`--depth-mm` 是相对推前实测位置的最大指令行程。`max_intrusion_m` 是低于原始表面的允许量，默认 0.002 m。单次请求和同一放置会话的累计预留行程均最多 50 mm。|
+| `--release-evidence` | 证据 JSON 绑定 `run_id`、`digest`、`observation_id`，提供 `supported`、`in_target`、`object_moved`、`lateral_m`、`yaw_rad`。空夹模式还需同一观测的 `phase_facts`，含服务定义的六项布尔事实。Python 调用方可传入 `visual` 和 `phase_facts` 回调。场景变化会使绑定证据失效。|
 
-# 2. 确认夹住之后：抬升、转运、入槽、松夹、撤离
-PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
-  carry --workdir outputs/robot_harness/auto/<时间>
+平台的 `lift/transfer/place` 要求物体已被夹持。空夹压板把每次逻辑下压、卸载、开夹、撤离分别映射为一个独立程序的首个 `approach`，其余段不会提交。每次要求物体有支撑、未夹持、未在目标位置、姿态可接受；现场证据与这些条件不符即停。遇到疑似阻挡时先保持夹爪开度沿基座 +Z 卸载，核对实测净空后才能张爪。运行超时、夹空和漂移均会停止推进。
 
-# 3. 确认入槽之后：提交完成确认
-PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
-  finish --workdir outputs/robot_harness/auto/<时间> --reason "枪在槽内，夹爪已松开并离开"
-
-# 4. 枪没完全进槽时：回到握把处夹住，竖直下压 N mm，再松开、撤离
-PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
-  press --workdir outputs/robot_harness/auto/<时间> --depth-mm 8
-
-# 机械臂已经停在握把旁时（上面这一步被挡住、停在松夹位置上方几毫米）：原地夹住再压
-PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
-  press --workdir outputs/robot_harness/auto/<时间> --depth-mm 8 --here
-
-# 把机械臂移到任务起点（头部相机能看全托盘）或移回托盘上方（撤离位置）
-PYTHONPATH=examples/inference_platform uv run --no-sync python examples/robot_harness/auto_pick_place.py \
-  move --workdir outputs/robot_harness/auto/<时间> --to start   # 或 carried
-```
-
-- **对准**：在枪上方 4 cm 处量手柄相对两指中线的偏差，横移到偏差不超过 1 mm，每次横移按上一次实际走到的量加提前量。测量要求手柄两边都能看到；抓取高度上手柄的阴影会盖住一侧，所以不在那里量。
-- **下降**：竖直降到抓取高度，再用实测关节算横向误差，超过 1 mm 就再修正。
-- **闭合**：检查夹爪停住的开度（36–46 mm），不是这个范围就停。
-- **续接**：两次命令之间如果运行超时或被中止，`carry` 按实测关节判断最后完成的是哪一段，从下一段续跑。在放置位续跑时在实测位置松夹，再按规划的位移撤离。
-- **下压**：`press` 先回到松夹位置（夹爪保持松夹时的开度），到位才闭合；推不动就在推到的位置松开并撤离。机械臂走不到位，实际下压量会比指令少。
+`session.json` 保留原始槽位、每个恢复 run、程序摘要、动作前后观测和累计行程。`pressed_mm` 只计算首个推前与最后一个已验证推后 TCP 的 Z 差。单步同时记录指令行程和实测行程。物体入槽深度仍需相对于槽位的独立测量。历史试验与离线验收见 [HANDOFF.md](HANDOFF.md)。
 
 Python 计算目标与机器人执行接口的分工参考 [Code as Policies](https://code-as-policies.github.io/)。可读轨迹代码和带观测证据的运行记录参考 [RoboHarness](https://github.com/BinceQu/RoboHarness)。需要适应部件位置变化时，可在相机和 TCP 标定后用 [ReKep](https://rekep-robot.github.io/) 的阶段几何约束表达抓取和槽位关系。
 

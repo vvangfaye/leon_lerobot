@@ -34,6 +34,7 @@ class Fake:
     """A service that discards the first decision of a phase, as the runtime does on a changed scene."""
 
     def __init__(self) -> None:
+        self.events=[dict(event='start',run_id='run-1',program={'sha256':'digest'})]
         self.chunks = 0
         self.observation = 0
         self.decisions: list[dict] = []
@@ -62,7 +63,7 @@ class Handler(BaseHTTPRequestHandler):
             {
                 "inference": {"revision": "revision-1"},
                 "harness": {
-                    "run_id": "run-1",
+                    "run_id": "run-1", "program": {"sha256":"digest"},
                     "phase": "finished" if fake.closed else "awaiting_decision",
                     "closed": fake.closed,
                     "outcome": "success" if fake.closed else None,
@@ -71,7 +72,7 @@ class Handler(BaseHTTPRequestHandler):
                     "pending": None
                     if fake.closed
                     else {
-                        "observation_id": f"obs-{fake.observation}",
+                        "run_id":"run-1", "observation_id": f"obs-{fake.observation}",
                         "next_stage": {"phase": next_phase(fake.chunks)},
                         "state": [0.0] * 7 + [0.04],
                         "frames": {},
@@ -91,7 +92,12 @@ class Handler(BaseHTTPRequestHandler):
                 if fake.finish_confirmations >= 2:
                     fake.closed = True
             elif body["action"] == "run_code" and len(fake.decisions) > 1:
+                phase=next_phase(fake.chunks)
                 fake.chunks += 1
+                for event in ('code_stage_start','code_stage_verified_position','observation'):
+                    fake.events.append(dict(event=event,phase=phase,run_id='run-1'))
+            elif body['action']=='run_code':
+                fake.events.append(dict(event='decision_discarded',run_id='run-1',reason='scene_changed',observation_id=body['observation_id']))
             self._send({"accepted": True})
         elif self.path == "/api/harness/start":
             self._send({"ok": True})
@@ -106,7 +112,9 @@ def service():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield Client(f"http://127.0.0.1:{server.server_port}"), server.fake  # type: ignore[attr-defined]
+        client=Client(f"http://127.0.0.1:{server.server_port}")
+        client.events_for=lambda run_id:list(server.fake.events)
+        yield client, server.fake  # type: ignore[attr-defined]
     finally:
         server.shutdown()
         server.server_close()

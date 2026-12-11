@@ -39,6 +39,7 @@ from adapt_code_policy import (  # noqa: E402
     tool_to_flange,
     warp_targets,
 )
+from residual_model import ShapingOptions, shape_transfer  # noqa: E402
 from gun_pose import GUN_POSES, ORIGIN_FROM_FREE, gun_frame, load_gun_poses  # noqa: E402
 
 TAIL = ("lift", "transfer", "place", "release", "retract")
@@ -172,6 +173,7 @@ def plan(
     above: float = ABOVE,
     survey: float = SURVEY,
     source: dict | None = None,
+    shaping: ShapingOptions | None = None,
 ) -> tuple[dict, dict]:
     """Full program for the live gun pose, starting at ``start`` (7 joints)."""
     actual = checked_limits(JOINT_LIMITS if limits is None else np.asarray(limits, dtype=float))
@@ -210,6 +212,7 @@ def plan(
             ),
         },
     )
+    document = shape_transfer(document, actual, shaping)
     return document, _summary(
         document, summary, ik, info, segments,
         above_joints_deg=np.degrees(q_above).round(2).tolist(),
@@ -231,6 +234,7 @@ def plan_from_survey(
     grasp_from_free: float = GRASP_FROM_FREE,
     survey: float = SURVEY,
     source: dict | None = None,
+    shaping: ShapingOptions | None = None,
 ) -> tuple[dict, dict]:
     """Program that continues from the survey pose.
 
@@ -273,6 +277,7 @@ def plan_from_survey(
             ),
         },
     )
+    document = shape_transfer(document, actual, shaping)
     return document, _summary(
         document, summary, ik, info, segments,
         survey_joints_deg=np.degrees(q_survey).round(2).tolist(),

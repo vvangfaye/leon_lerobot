@@ -55,12 +55,11 @@ def live_layout() -> SceneLayout:
 
 
 @pytest.fixture(scope="module")
-def planned() -> CodeProgram:
+def planned(tmp_path_factory) -> CodeProgram:
     program = CodeProgram.load(BODY_PROGRAM)
     poses = load_gun_poses()
     document, _ = plan(program, gun_frame(poses["ep81"]), gun_frame(poses["live"]), start=program.start[:7])
-    path = Path(__file__).parent / "__pycache__" / "planned_pick_place.json"
-    path.parent.mkdir(exist_ok=True)
+    path = tmp_path_factory.mktemp('planned') / 'planned_pick_place.json'
     path.write_text(json.dumps(document, allow_nan=False))
     return CodeProgram.load(path)
 

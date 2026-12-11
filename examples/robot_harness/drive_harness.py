@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from dataclasses import dataclass
 import json
 import shutil
 import sys
@@ -86,8 +87,63 @@ def start_body(revision: str, digest: str, *, timeout: float = 120.0, duration: 
     }
 
 
+@dataclass(frozen=True)
+class Reconciliation:
+    status: str
+    verified: tuple[str, ...]
+    observation: dict | None = None
+
+
+class StageError(RuntimeError):
+    def __init__(self, phase: str, status: str):
+        self.phase, self.status = phase, status
+        super().__init__(f"{phase}: {status}")
+
+
+def reconcile(run_id: str, digest: str, events: list[dict], phase: str) -> Reconciliation:
+    if not events or any(e.get("run_id") != run_id for e in events):
+        return Reconciliation("unknown_run", ())
+    start = events[0]
+    if start.get("event") != "start" or start.get("program", {}).get("sha256") != digest:
+        return Reconciliation("unknown_program", ())
+    verified: list[str] = []
+    active = None
+    observation = None
+    discarded = False
+    finished = None
+    for e in events[1:]:
+        kind = e["event"]
+        if kind == "code_stage_start":
+            if active is not None or e["phase"] != next_phase(len(verified)):
+                return Reconciliation("unknown_sequence", tuple(verified))
+            active = e["phase"]
+            discarded = False
+        elif kind == "code_stage_verified_position":
+            if active != e["phase"]:
+                return Reconciliation("unknown_sequence",tuple(verified))
+            verified.append(active)
+            active = None
+        elif kind == "observation" and observation is None and verified and verified[-1] == phase and active is None:
+            observation = e
+        elif kind == "decision_discarded":
+            discarded = e.get("reason") == "scene_changed"
+        elif kind == "finish":
+            finished = e
+    if phase in verified:
+        status = "verified" if observation else "verified_no_observation"
+    elif finished and active:
+        status = ("retract_failed" if active == "retract" else
+                  "stage_timeout" if "到位超时" in finished.get("reason","") else "stage_aborted")
+    elif finished:
+        status = "closed_before_stage"
+    else:
+        status = "executing" if active else "scene_changed" if discarded else "not_started"
+    return Reconciliation(status, tuple(verified), observation)
+
+
 class Client:
     """Thin JSON client for the local service."""
+
 
     def __init__(self, base: str = BASE) -> None:
         self.base = base
@@ -158,39 +214,101 @@ class Client:
         digest = hashlib.sha256(PROGRAM.read_bytes()).hexdigest()
         return self.post("/api/harness/start", start_body(revision, digest, timeout=timeout, duration=duration)) is not None
 
-    def run_phase(self, phase: str, reason: str, attempts: int = 6, settle: float = 4.0) -> bool:
-        """Submit ``run_code`` for the harness's next phase and retry while the runtime discards it."""
-        for attempt in range(1, attempts + 1):
-            state = self.wait_pending()
-            if state is None:
-                print("no pending observation for", phase)
-                return False
-            index = state.get("policy_chunks", 0)
-            if next_phase(index) != phase:
-                print("harness expects", next_phase(index), "not", phase)
-                return False
-            body = decision_body(state["run_id"], state["pending"]["observation_id"], "run_code", evaluation_for(phase, reason))
-            if self.post("/api/harness/decision", body) is None:
-                return False
-            deadline = time.monotonic() + settle
-            while time.monotonic() < deadline:
-                time.sleep(0.3)
-                state = self.harness() or {}
-                if state.get("closed"):
-                    break
-                if state.get("policy_chunks", 0) > index:
-                    print(phase, "accepted on attempt", attempt)
-                    return True
-            print(phase, "not executed after attempt", attempt, "(decision discarded or rejected)")
-        return False
+    def start_owned(self, digest: str, *, timeout: float, duration: float) -> str:
+        revision = self.call("GET", "/api/harness")["inference"]["revision"]
+        status = self.post("/api/harness/start", start_body(revision,digest,timeout=timeout,duration=duration)) or {}
+        harness = status.get("harness") or {}
+        if not harness.get("run_id") or (harness.get("program") or {}).get("sha256") != digest:
+            raise StageError("start", "unverified_start_receipt")
+        return harness["run_id"]
 
-    def confirm(self, reason: str, attempts: int = 8) -> dict | None:
+    def events_for(self, run_id: str) -> list[dict]:
+        if not run_id.isalnum():
+            raise StageError("read", "invalid_run_id")
+        path = ROOT / "outputs/robot_harness/runs" / run_id / "events.jsonl"
+        try:
+            # A concurrently appended partial line is not evidence.
+            raw = path.read_bytes().split(b"\n")[:-1]
+            return [json.loads(line) for line in raw]
+        except (OSError, ValueError) as exc:
+            raise StageError("read","unknown_event_history") from exc
+
+    def owned(self, run_id: str, digest: str) -> dict:
+        state = self.harness() or {}
+        if state.get("run_id") != run_id or (state.get("program") or {}).get("sha256") != digest:
+            raise StageError("identity","unknown_run_or_program")
+        return state
+
+    def execute_until(self, phase: str, expected_run: str, digest: str, *, timeout: float = 65.,
+                      expected_observation: str | None = None, reason: str | None = None, facts: dict | None = None) -> dict:
+        """One submission per observation. Only an explicit discard permits a new submission."""
+        deadline = time.monotonic() + timeout
+        submitted = None
+        while time.monotonic() < deadline:
+            state = self.owned(expected_run,digest)
+            events = self.events_for(expected_run)
+            result = reconcile(expected_run,digest,events,phase)
+            if result.status == "verified":
+                return result.observation
+            if result.status not in ("not_started","executing","scene_changed","verified_no_observation"):
+                raise StageError(phase,result.status)
+            if state.get("closed"):
+                raise StageError(phase,result.status)
+            pending = state.get("pending") or {}
+            obs = pending.get("observation_id")
+            if submitted and any(e.get("event")=="decision_discarded" and e.get("reason")=="scene_changed"
+                                 and e.get("observation_id")==submitted for e in events):
+                if expected_observation:
+                    raise StageError(phase,"scene_changed")
+                if obs and obs != submitted:
+                    submitted = None
+            if submitted is None and obs and result.status in ("not_started","scene_changed"):
+                if (next_phase(len(result.verified)) != phase or (pending.get("next_stage") or {}).get("phase") != phase
+                    or pending.get("run_id") != expected_run):
+                    raise StageError(phase,"unexpected_phase")
+                if expected_observation and obs != expected_observation:
+                    raise StageError(phase,"scene_changed")
+                submitted = obs
+                if any(e.get("event")=="decision" and e.get("decision",{}).get("observation_id")==obs
+                       for e in events):
+                    continue
+                evaluation=evaluation_for(phase,reason or f"checked {phase}")
+                if facts is not None:
+                    if not expected_observation or set(facts)!=set(FACTS) or any(type(v) is not bool for v in facts.values()):
+                        raise StageError(phase,"missing bound visual facts")
+                    evaluation.update(facts)
+                body = decision_body(expected_run,obs,"run_code",evaluation)
+                try:
+                    self.post("/api/harness/decision",body)
+                except (OSError,TimeoutError):
+                    pass  # Resolve the receipt from the event log, never blindly replay.
+            time.sleep(.025)
+        raise StageError(phase,"unverified_receipt" if submitted else "not_started")
+
+    def run_phase(self, phase: str, reason: str, attempts: int = 6, settle: float = 4.0) -> bool:
+        """Drive an explicitly requested phase, requiring a verified endpoint observation."""
+        state=self.wait_pending()
+        if not state or next_phase(state.get("policy_chunks",-1))!=phase:
+            return False
+        digest=(state.get("program") or {}).get("sha256")
+        if not digest:
+            return False
+        try:
+            self.execute_until(phase,state["run_id"],digest,timeout=max(65.,attempts*settle),reason=reason)
+        except StageError as exc:
+            print(exc)
+            return False
+        return True
+
+    def confirm(self, reason: str, attempts: int = 8, *, expected_run: str | None = None, digest: str | None = None) -> dict | None:
         """Submit one completion confirmation against a fresh observation."""
         for attempt in range(1, attempts + 1):
             state = self.wait_pending()
             if state is None:
                 print("no pending observation")
                 return None
+            if expected_run and (state.get("run_id") != expected_run or (state.get("program") or {}).get("sha256") != digest):
+                raise StageError("finish","unknown_run")
             observation_id = state["pending"]["observation_id"]
             body = decision_body(state["run_id"], observation_id, "finish", finish_evaluation(reason))
             if self.post("/api/harness/decision", body) is None:
@@ -199,6 +317,8 @@ class Client:
             while time.monotonic() < deadline:
                 time.sleep(0.3)
                 now = self.harness() or {}
+                if expected_run and (now.get("run_id")!=expected_run or (now.get("program") or {}).get("sha256")!=digest):
+                    raise StageError("finish","unknown_run")
                 if now.get("closed") or (now.get("pending") or {}).get("observation_id") != observation_id:
                     print("finish accepted on attempt", attempt, "closed" if now.get("closed") else "new observation")
                     return now
