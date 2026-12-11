@@ -17,12 +17,13 @@ if str(HARNESS) not in sys.path:
 
 from adapt_code_policy import DEMO_GUN, build  # noqa: E402
 
-pytestmark = pytest.mark.skipif(not BODY_PROGRAM.exists(), reason="EP81 program is not compiled")
+REFERENCE = BODY_PROGRAM.with_name("body.ep81.json")
+pytestmark = pytest.mark.skipif(not REFERENCE.exists(), reason="EP81 program is not compiled")
 
 
 @pytest.fixture(scope="module")
 def program() -> CodeProgram:
-    return CodeProgram.load(BODY_PROGRAM)
+    return CodeProgram.load(REFERENCE)
 
 
 def stage(program: CodeProgram, phase: str):

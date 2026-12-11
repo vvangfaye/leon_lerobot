@@ -22,6 +22,7 @@ from drive_harness import (  # noqa: E402
     PHASES,
     STAGE_OF,
     Client,
+    StageError,
     decision_body,
     evaluation_for,
     finish_evaluation,
@@ -165,6 +166,41 @@ def test_run_phase_refuses_a_phase_the_harness_does_not_expect(service) -> None:
     fake.chunks = 2
     assert client.run_phase("approach", "stale", settle=0.3) is False
     assert fake.decisions == []
+
+
+def test_owned_run_waits_for_the_first_complete_log_record(service, monkeypatch) -> None:
+    client, fake = service
+    reads = 0
+
+    def startup_events(run_id):
+        nonlocal reads
+        assert run_id == "run-1"
+        reads += 1
+        if reads <= 2:
+            assert not fake.decisions
+            if reads == 1:
+                raise StageError("read", "unknown_event_history")
+            return []
+        return list(fake.events)
+
+    monkeypatch.setattr(client, "events_for", startup_events)
+    client.execute_until("approach", "run-1", "digest")
+    assert fake.chunks == 1
+    assert [d["observation_id"] for d in fake.decisions] == ["obs-0", "obs-1"]
+
+
+def test_lost_log_after_submission_does_not_resubmit(service, monkeypatch) -> None:
+    client, fake = service
+
+    def events(run_id):
+        if fake.decisions:
+            raise StageError("read", "unknown_event_history")
+        return list(fake.events)
+
+    monkeypatch.setattr(client, "events_for", events)
+    with pytest.raises(StageError, match="unknown_event_history"):
+        client.execute_until("approach", "run-1", "digest")
+    assert len(fake.decisions) == 1
 
 
 def test_two_confirmations_close_the_run(service) -> None:

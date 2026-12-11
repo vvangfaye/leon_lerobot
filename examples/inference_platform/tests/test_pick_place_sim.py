@@ -34,8 +34,9 @@ from scene import GUN_HANDLE_SEGMENTS, SceneLayout, build_scene  # noqa: E402
 from simulate import replay  # noqa: E402
 
 MODEL = DEFAULT_OUTPUT / "nero.xml"
+REFERENCE = BODY_PROGRAM.with_name("body.ep81.json")
 pytestmark = pytest.mark.skipif(
-    not MODEL.exists() or not BODY_PROGRAM.exists() or not GUN_POSES.exists(),
+    not MODEL.exists() or not REFERENCE.exists() or not GUN_POSES.exists(),
     reason="the NERO model, the EP81 program or the measured gun poses are missing",
 )
 
@@ -56,7 +57,7 @@ def live_layout() -> SceneLayout:
 
 @pytest.fixture(scope="module")
 def planned(tmp_path_factory) -> CodeProgram:
-    program = CodeProgram.load(BODY_PROGRAM)
+    program = CodeProgram.load(REFERENCE)
     poses = load_gun_poses()
     document, _ = plan(program, gun_frame(poses["ep81"]), gun_frame(poses["live"]), start=program.start[:7])
     path = tmp_path_factory.mktemp('planned') / 'planned_pick_place.json'
@@ -74,7 +75,7 @@ def test_measured_gun_tapers_and_reaches_the_free_end(tmp_path) -> None:
         assert GUN_HANDLE_SEGMENTS[-1][1] == pytest.approx(GRASP_FROM_FREE)  # the origin is the grasp point
         # The gun rests on the tabletop. Its centre of mass lies beyond the body, so it tips onto
         # the handle and the grasp point settles a few millimetres below the body's mid-height.
-        sim.reset(np.r_[CodeProgram.load(BODY_PROGRAM).start[:7], 0.04], settle=1.0)
+        sim.reset(np.r_[CodeProgram.load(REFERENCE).start[:7], 0.04], settle=1.0)
         snapshot = sim.snapshot()
         assert "gun:table" in snapshot["contacts"]
         assert snapshot["gun_tilt_deg"] < 5.0
@@ -84,7 +85,7 @@ def test_measured_gun_tapers_and_reaches_the_free_end(tmp_path) -> None:
 
 
 def test_excluding_link5_link7_removes_the_permanent_contact(tmp_path) -> None:
-    program = CodeProgram.load(BODY_PROGRAM)
+    program = CodeProgram.load(REFERENCE)
     contacts = []
     for exclude in (False, True):
         sim = NeroSim(build_scene(MODEL, tmp_path / f"scene_{exclude}.xml", layout=replace(live_layout(), exclude_link5_link7=exclude)))

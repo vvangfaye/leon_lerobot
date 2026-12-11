@@ -242,11 +242,23 @@ class Client:
     def execute_until(self, phase: str, expected_run: str, digest: str, *, timeout: float = 65.,
                       expected_observation: str | None = None, reason: str | None = None, facts: dict | None = None) -> dict:
         """One submission per observation. Only an explicit discard permits a new submission."""
-        deadline = time.monotonic() + timeout
+        now = time.monotonic()
+        deadline = now + timeout
+        start_grace = now + min(2.0, timeout)
         submitted = None
         while time.monotonic() < deadline:
             state = self.owned(expected_run,digest)
-            events = self.events_for(expected_run)
+            try:
+                events = self.events_for(expected_run)
+            except StageError as exc:
+                if (exc.status == "unknown_event_history" and submitted is None
+                        and not state.get("closed") and time.monotonic() < start_grace):
+                    time.sleep(.05)
+                    continue
+                raise
+            if not events and submitted is None and not state.get("closed") and time.monotonic() < start_grace:
+                time.sleep(.05)
+                continue
             result = reconcile(expected_run,digest,events,phase)
             if result.status == "verified":
                 return result.observation

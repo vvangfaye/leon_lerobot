@@ -23,15 +23,16 @@ from stage_program import (  # noqa: E402
     hold_program,
 )
 
+REFERENCE = BODY_PROGRAM.with_name("body.ep81.json")
 pytestmark = pytest.mark.skipif(
-    not BODY_PROGRAM.exists() or not GUN_POSES.exists(), reason="EP81 program or measured gun poses are missing"
+    not REFERENCE.exists() or not GUN_POSES.exists(), reason="EP81 program or measured gun poses are missing"
 )
 TAIL = ("lift", "transfer", "place", "release", "retract")
 
 
 @pytest.fixture(scope="module")
 def planned() -> dict:
-    program = CodeProgram.load(BODY_PROGRAM)
+    program = CodeProgram.load(REFERENCE)
     poses = load_gun_poses()
     document, _ = plan(program, gun_frame(poses["ep81"]), gun_frame(poses["live"]), start=program.start[:7])
     return document

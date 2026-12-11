@@ -182,10 +182,51 @@ AGY 交叉复审后，`PickPlace.run()` 先核对打开运行的归属，再写�
 
 全量离线复验（`PYTHONPATH=examples/inference_platform .venv/bin/pytest examples/inference_platform/tests -rs`）407 项通过、0 项失败、2 项跳过，耗时 120.40 秒。跳过的 `test_calibrate_head_camera.py` 和 `test_pick_place_sim.py` 均需当前虚拟环境缺少的 MuJoCo 包。
 
-## 下一步
+## 真机对照与闭环入槽（2026-12-11）
 
-- 提交及真机动作分别等待用户确认。历史记录称服务运行于 7862，本轮未探测端口。磁盘清理后根盘可用约 662 GB。测试产物放在临时目录。
-- 现场复核枪身相对槽位的高度、横向位姿及支撑状态，尤其是 50 mm 下压的行程缺口。独立确认前，入槽结论保留为未知。
-- 仿真里的实测外形枪模型无法保持夹持姿态（见「仿真回放」）。是否给握柄建非圆截面、标定夹持力矩，或调整规划的抬升高度，需要用户决定。
-- 头部相机失焦的原因（自动对焦卡住，还是镜头被碰过）需要查；`Corrupt JPEG data` 的来源需要重启服务后长时间观察。
-- 尚未做的建议：重复性验证（同一枪位姿多次取放）、真机头部相机外参标定、场景变化阈值复核。
+**Trial 1（`--feedforward off`）**，工作目录 `outputs/robot_harness/auto/20261211_cmp_off/`，放置运行 `c8b3bd9aba734b42b39a79e272187a37`。一次抓取成功，勘察横向偏差 −0.37 mm，抓取高度横向偏差 +0.42 mm，实测夹爪开度 39.6 mm。搬运零中止，`let-go` 与回到 EP81 起点均正常。下表取各阶段归档观测减名义目标。日志中的平台到位事件与后续归档观测采样时刻不同。
+
+| 阶段 | 最大关节残差 | ΔTCP XYZ（mm） | 姿态差 |
+|---|---:|---|---:|
+| 抬升 `lift` | 0.829°（J2） | [+5.15, +0.50, −9.95] | 1.49° |
+| 转运 `transfer` | 0.818°（J4） | [+1.45, +2.26, −7.71] | 1.02° |
+| 放置 `place` | 0.540°（J5） | [−1.22, +1.63, +1.42] | 0.73° |
+
+后续入槽排查有三条量化记录。
+
+1. 旧头部单应拟合混入盒角，估出盒槽偏移约 (−2.4, −1.0) mm。按固定基准与盒角分开拟合，估出相机偏转约 3.76°，盒槽在基座系 ΔX=−7.0 mm、ΔY=−9.6 mm、Δyaw=+1.0°。
+2. EP81 f=308–322 按压记录出现 J2=+1.41°、J7=+1.56° 的 PD 滞后，超过平台 0.8° 中间阶段到位判据。分段按压因此可能提前中止。
+3. 5 mm 窄压头沿银色弧面侧滑。一次记录中 Y 相对下压起点偏移 −7.15 mm，相对指令终点偏差 −10.65 mm。
+
+**一次闭环按压成功**，运行 `e5f8ff5c85c4400ea15b8c218c2c84a6`。夹爪实测张口 18.03 mm，两指跨左上银肩与黑端盖内缘，倾角 17°。沿基座 +Y 逐步补偿 5.50 mm，连续下压。最低指尖高度从 75.49 mm 到采样最低 54.90 mm，停稳 55.26 mm。到最深采样点的 TCP 位移 ΔZ=−20.54 mm、ΔY=+1.85 mm，停稳最大关节残差 0.638°，通过 0.8° 到位校验。无遮挡俯视差值峰值 153/255，现场用户肉眼确认完全入槽。
+
+返程 `back_high_1` 实测停稳为 97.72 mm，跌破 100 mm 下限后关闭该运行。从实测位纯 +Z 抬至 137.64 mm，经高航点安全返至 EP81 起点。10 个 harness run 全部关闭，`body.json` 按试验前备份逐字节恢复（SHA-256 `5a366a26…`）。此后用户通过 `drive_harness.py park` 安全收起 can1 并确认失能。图像与运行记录见 `outputs/robot_harness/auto/20261211_cmp_off/codex_ctrl/live_20261211_172109/` 下的 `before_after_panel.jpg`、`result.json` 和各阶段遥测。
+
+### 未提交的离线改动
+
+- [residual_model.py](residual_model.py) 用腕部、掌部及双指包络与局部雅可比界检查扫掠。预加载保持未认证轴的名义指令，并用全轴误差界复核净空。对应回归覆盖真实桌面和 EP81 轨迹。
+- [drive_harness.py](drive_harness.py) 在己方运行启动且尚未提交首条决策时，最多等 2 秒让事件日志写出首条完整记录。提交后日志缺失立即报错，避免重复提交。替身测试覆盖两种情况。
+- [live_registration.py](live_registration.py) 先用固定桌面与安装板同名点和各点实测高度拟合相机位姿，再把独立盒角投回基座 Z=58 mm 平面拟合托盘的二维刚体位移。点数、分布或两项 RMS 不合格时返回原因并不给可用偏移。保留旧单应接口。新增纯函数给出更新后的盒壁与可选泡棉 AABB，以及 100 mm 实测高空下限与默认 15 mm 规划下沉预算的校验结果。流程需要人工标注或测量基准点，标定结果不会自动写入 `body.ep81.json`。
+- 适配、规划、阶段续接和仿真测试均显式读取 EP81 归档 `body.ep81.json`，避免用当前装载在 `body.json` 的真机程序作测试夹具。
+
+本轮全量离线回归（`PYTHONPATH=examples/inference_platform .venv/bin/python -m pytest examples/inference_platform/tests -rs`）432 项通过、0 项失败、2 项跳过，耗时 122.25 秒。跳过的仍是依赖 MuJoCo 的相机标定和抓放仿真。
+
+## 下一次上机与路线
+
+现场授权并确认 can1 从 EP81 起点就绪后，按 Trial 1 的物体摆位、夹持方式和名义槽位执行 **Trial 2（`preload_return`）**。取同一份已核验安全配置和独立工作目录，沿用名义 `body.ep81.json`，本次对照只改变转运前馈。以下用 Trial 1 归档的基座系枪位姿，现场核对摆位后再执行。先执行 `pick`，确认抓取，再执行 `carry`。若在放置后等待松夹，现场核对物体支撑和姿态，再用绑定当前 run、程序摘要及观测 ID 的证据执行 `let-go`。
+
+用 Trial 1 归档程序与下方配置离线预检，`preload_return` 通过可认证轴校验，J4 保持名义指令，转运终点及后续阶段保持原值。
+
+```bash
+export PYTHONPATH=examples/inference_platform:examples/robot_harness
+workdir=outputs/robot_harness/auto/20261211_cmp_preload
+safety=outputs/robot_harness/auto/safety_config_20261211.json
+reference=outputs/robot_harness/code_policy/body.ep81.json
+.venv/bin/python examples/robot_harness/auto_pick_place.py --safety-config "$safety" --feedforward preload_return pick --workdir "$workdir" --reference "$reference" --gun-pose -0.484559265465 -0.106428950286 17.462608603
+.venv/bin/python examples/robot_harness/auto_pick_place.py --safety-config "$safety" --feedforward preload_return carry --workdir "$workdir"
+# 生成与当前观测绑定的现场证据后执行
+.venv/bin/python examples/robot_harness/auto_pick_place.py --safety-config "$safety" --feedforward preload_return --release-evidence "$workdir/release_evidence.json" let-go --workdir "$workdir"
+```
+
+- **P1** 在相同配置下比较两组抬升、转运和放置的关节与 TCP 残差，并记录转运全段最低指尖。现场复测固定基准、托盘顶面与泡棉边界，再对高空航点验证下沉预算和实测下限。调整几何或航点后的结果另起一组对照。
+- **P2** 在多组摆位验证视觉配准的重复性。按压控制用腕图与关节反馈区分侧滑、接触和到位，再用现场观察或独立高度证据判断入槽。仿真继续核验实体枪的持握模型、泡棉摩擦和接触边界。

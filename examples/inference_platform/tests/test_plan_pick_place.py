@@ -32,8 +32,9 @@ from plan_pick_place import (  # noqa: E402
     survey_program,
 )
 
+REFERENCE = BODY_PROGRAM.with_name("body.ep81.json")
 pytestmark = pytest.mark.skipif(
-    not BODY_PROGRAM.exists() or not GUN_POSES.exists(), reason="EP81 program or measured gun poses are missing"
+    not REFERENCE.exists() or not GUN_POSES.exists(), reason="EP81 program or measured gun poses are missing"
 )
 LIMITS = checked_limits(JOINT_LIMITS)
 GUN_Z = TABLE_Z + RADIUS
@@ -61,7 +62,7 @@ def gun_at(flange_position: np.ndarray, flange_rotation: np.ndarray, relative) -
 
 @pytest.fixture(scope="module")
 def program() -> CodeProgram:
-    return CodeProgram.load(BODY_PROGRAM)
+    return CodeProgram.load(REFERENCE)
 
 
 @pytest.fixture(scope="module")
@@ -272,7 +273,7 @@ def test_cli_lateral_shift_starts_from_the_actual_tool_position(program, planned
         "argv",
         [
             "plan_pick_place.py",
-            "--program", str(BODY_PROGRAM),
+            "--program", str(program.path),
             "--gun-poses", str(poses),
             "--from-survey", *(str(value) for value in measured),
             "--lateral-mm", "-4.5",

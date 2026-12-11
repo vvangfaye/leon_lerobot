@@ -6,8 +6,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
 import numpy as np
-from inference_platform.code_policy import JOINT_LIMITS, PHASES, checked_limits, validate_path
-from pyAgxArm.utiles.mdh_kinematics import fk_from_mdh, get_mdh
+from inference_platform.code_policy import JOINT_LIMITS, MAX_WIDTH, PHASES, checked_limits, validate_path
+from pyAgxArm.utiles.mdh_kinematics import get_mdh
 from scipy.spatial.transform import Rotation
 
 from adapt_code_policy import TOOL_CENTER, flange_pose
@@ -15,8 +15,40 @@ from adapt_code_policy import TOOL_CENTER, flange_pose
 DEADBAND = math.radians(0.1)
 TIP_EXTENSION = 0.0133
 MDH = get_mdh("nero")
-# Triangle inequality bound on the distance from any joint axis to any modeled point.
-REACH = sum(abs(d) + abs(a) for d, a, _, _ in MDH) + np.linalg.norm(TOOL_CENTER) + 0.1
+PALM_END = np.array([.085, 0., 0.])
+MDH_LENGTHS = np.array([abs(d) + abs(a) for d, a, _, _ in MDH])
+
+
+def _joint_frames(q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Positions and rotations of the seven modified-DH frames in base coordinates."""
+    origins = []
+    rotations = []
+    p, r = np.zeros(3), np.eye(3)
+    for (d, a, alpha, offset), angle in zip(MDH, q, strict=True):
+        c, s = math.cos(angle + offset), math.sin(angle + offset)
+        ca, sa = math.cos(alpha), math.sin(alpha)
+        p = p + r @ [a, -sa * d, ca * d]
+        r = r @ [[c, -s, 0.], [ca * s, ca * c, -sa], [sa * s, sa * c, ca]]
+        origins.append(p)
+        rotations.append(r)
+    return np.asarray(origins), np.asarray(rotations)
+
+
+def _point_radii(points: np.ndarray, depth: np.ndarray, offsets: np.ndarray, origins: np.ndarray,
+                 axes: np.ndarray, delta: np.ndarray) -> np.ndarray:
+    """Bound Cartesian displacement of each point, component by component."""
+    # The origin of MDH frame j lies on the axis of joint j. A point on an
+    # upstream link has no dependence on any of the downstream joint angles.
+    jac = np.cross(axes, points[:, None, :] - origins)
+    jac *= (np.arange(len(MDH)) < depth[:, None])[:, :, None]
+    first = np.einsum("pja,j->pa", abs(jac), delta)
+    # Each fixed translation is rotated by the joints preceding it. Along a
+    # straight joint perturbation, a product of rotations has second derivative
+    # norm bounded by the square of the sum of its absolute joint increments.
+    prefix = np.r_[0., np.cumsum(delta)]
+    curvature = np.r_[0., np.cumsum(MDH_LENGTHS * prefix[:-1] ** 2)]
+    remainder = .5 * (curvature[depth] + offsets * prefix[depth] ** 2)
+    return first + remainder[:, None]
 
 
 def vector(value: object, n: int) -> np.ndarray:
@@ -157,7 +189,7 @@ def predict_residual(q_nom: np.ndarray, terminal_direction: np.ndarray, load_sta
 def fingertip_offsets(jaw: float, half_pad: float) -> np.ndarray:
     # All distal face corners, including finger thickness. Coordinates in link7.
     return np.array([[TIP_EXTENSION, y, side * jaw / 2 + z]
-                     for y in (-half_pad, half_pad) for side in (-1, 1) for z in (-half_pad, half_pad)])
+                     for side in (-1, 1) for y in (-half_pad, half_pad) for z in (-half_pad, half_pad)])
 
 
 @dataclass(frozen=True)
@@ -170,26 +202,47 @@ class Geometry:
     clearance_m: float = .001
     near_contact: bool = False
 
-    def clearance(self, q: np.ndarray, jaw: float) -> float:
+    def clearance(self, q: np.ndarray, jaw: float, *, joint_radius: np.ndarray | None = None,
+                  jaw_radius: float = 0.) -> float:
         params = [self.table_z, self.link_radius, self.pad_half_width, self.clearance_m]
         if not np.isfinite(params).all() or min(params[1:]) < 0 or self.pad_half_width > .025:
             raise ValueError("invalid fixture geometry")
-        p, r = flange_pose(q)
-        tcp = p + r @ TOOL_CENTER
-        corners = tcp + fingertip_offsets(jaw, self.pad_half_width) @ r.T
-        # First fixed pedestal stands on the table. Moving links start at the first MDH origin.
-        origins = [np.asarray(fk_from_mdh(MDH[:i], q[:i])[:3]) for i in range(1, 8)]
-        spans = [(a, b, self.link_radius) for a, b in zip(origins, origins[1:])]
-        spans += [(p, tcp, self.link_radius), (np.minimum(tcp,corners.min(0)), np.maximum(tcp,corners.max(0)), 0.)]
-        gap = math.inf
-        for a, b, radius in spans:
-            lo, hi = np.minimum(a, b) - radius, np.maximum(a, b) + radius
-            gap = min(gap, lo[2] - self.table_z)
-            for low, high in self.boxes:
-                low, high = vector(low, 3), vector(high, 3)
-                if np.any(high <= low):
-                    raise ValueError("invalid fixture box")
-                gap = min(gap, float(np.max(np.maximum(low - hi, lo - high))))
+        if not 0 <= jaw <= MAX_WIDTH or not math.isfinite(jaw_radius) or jaw_radius < 0:
+            raise ValueError("invalid jaw sweep")
+        origins, rotations = _joint_frames(vector(q, 7))
+        p, r = origins[-1], rotations[-1]
+        distal = (TOOL_CENTER + fingertip_offsets(jaw, self.pad_half_width)).reshape(2, 4, 3)
+        # Two separate narrow prisms. Each finger extends from the palm face
+        # to its four distal corners at the current jaw separation.
+        proximal = distal.copy()
+        proximal[:, :, 0] = PALM_END[0]
+        finger_vertices = np.concatenate((proximal, distal), axis=1).reshape(16, 3)
+        local = np.vstack((PALM_END, finger_vertices))
+        points = np.vstack((origins, p + local @ r.T))
+        radii = np.zeros_like(points)
+        if joint_radius is not None:
+            delta = vector(joint_radius, 7)
+            if np.any(delta < 0):
+                raise ValueError("invalid joint sweep")
+            depth = np.r_[np.arange(1, 8), np.full(len(local), 7)]
+            offsets = np.r_[np.zeros(7), np.linalg.norm(local, axis=1)]
+            radii = _point_radii(points, depth, offsets, origins, rotations[:, :, 2], delta)
+        # Jaw motion shifts a finger by half the opening change, at any arm pose.
+        radii[8:] += .5 * jaw_radius
+        low, high = points - radii, points + radii
+        # Omit the fixed pedestal. Connect the moving origins and extend the
+        # wrist envelope only as far as the drive housing's palm face.
+        lo = np.minimum(low[:7], low[1:8]) - self.link_radius
+        hi = np.maximum(high[:7], high[1:8]) + self.link_radius
+        lo = np.vstack((lo, low[8:].reshape(2, 8, 3).min(axis=1)))
+        hi = np.vstack((hi, high[8:].reshape(2, 8, 3).max(axis=1)))
+        gap = lo[:, 2].min() - self.table_z
+        for box_low, box_high in self.boxes:
+            box_low, box_high = vector(box_low, 3), vector(box_high, 3)
+            if np.any(box_high <= box_low):
+                raise ValueError("invalid fixture box")
+            separation = np.maximum(box_low - hi, lo - box_high).max(axis=1)
+            gap = min(gap, separation.min())
         return float(gap - self.clearance_m)
 
 
@@ -208,7 +261,7 @@ class Budget:
 
 def validate_candidate(nominal: np.ndarray, commanded: np.ndarray, limits: np.ndarray,
                        geometry: Geometry, budget: Budget, error_box: np.ndarray | None = None) -> None:
-    """Reject the whole path. Interval/sweep inflation uses a global chain-length bound."""
+    """Reject the whole path if any swept collision envelope lacks clearance."""
     limits = checked_limits(np.asarray(limits, dtype=float))
     anchor, measured = vector(budget.anchor, 8), vector(budget.measured_start, 8)
     nominal, commanded = np.asarray(nominal, dtype=float), np.asarray(commanded, dtype=float)
@@ -252,11 +305,14 @@ def validate_candidate(nominal: np.ndarray, commanded: np.ndarray, limits: np.nd
                 or np.linalg.norm(displacement) + budget.visual_lead_m > min(.002, budget.tcp_cap_m) + 1e-12
                 or angle > budget.rotation_cap_rad or geometry.near_contact and abs(displacement[2]) > 1e-7):
             raise ValueError("compensation exceeds joint/TCP/orientation/normal budget")
-        # Cover continuous joint interpolation and the stipulated tracking tube.
+        # Every interpolated command lies within half a sample of some tested
+        # pose. Add the tracking box before bounding, including mixed terms.
         n = max(1, math.ceil(np.max(abs(q - previous)) / math.radians(.5)))
-        inflate = REACH * (box.sum() + abs(q - previous).sum() / (2*n)) + abs(cmd[7] - previous_jaw) / (4*n)
-        for f in np.linspace(0, 1, n+1):
-            if geometry.clearance(previous + f*(q-previous), previous_jaw + f*(cmd[7]-previous_jaw)) <= inflate:
+        joint_radius = box + abs(q - previous) / (2 * n)
+        jaw_radius = abs(cmd[7] - previous_jaw) / (2 * n)
+        for f in np.linspace(0., 1., n + 1):
+            if geometry.clearance(previous + f * (q - previous), previous_jaw + f * (cmd[7] - previous_jaw),
+                                  joint_radius=joint_radius, jaw_radius=jaw_radius) <= 0.:
                 raise ValueError("insufficient swept link/fingertip clearance")
         previous, previous_jaw = q, cmd[7]
 
@@ -271,39 +327,50 @@ class CompensationResult:
 
 def shape_free_path(rows: np.ndarray, estimate: ResidualEstimate, limits: np.ndarray, geometry: Geometry,
                     budget: Budget, mode: str = "preload_return") -> CompensationResult:
-    """Certificate conditional on the supplied tracking interval, never on a presumed preload gain."""
+    """Shape certified axes while checking the full tracking box for clearance."""
     try:
+        if mode not in ("preload_return", "endpoint_offset"):
+            raise ValueError("unknown compensation mode")
         nominal = np.asarray(rows, dtype=float)
         delta, radius = vector(estimate.predicted_delta_rad, 7), vector(estimate.uncertainty_rad, 7)
         worst = abs(delta) + radius
-        if not estimate.valid or np.any(radius < 0) or np.any(worst > math.radians(.8) - budget.eps_rad):
+        gate = math.radians(.8) - budget.eps_rad
+        certified = worst <= gate
+        if (not estimate.valid or np.any(radius < 0) or not np.any(certified)
+                or (mode == "endpoint_offset" and not np.all(certified))):
             raise ValueError("tracking interval cannot certify 0.8 degree gate")
-        if mode not in ("preload_return", "endpoint_offset"):
-            raise ValueError("unknown compensation mode")
         validate_candidate(nominal, nominal, limits, geometry, budget, worst)
-        lead = -delta
+        lead = np.where(certified, -delta, 0.)
         jac = tcp_jacobian(nominal[-1, :7])
         if geometry.near_contact:
-            normal = jac[2]
+            normal = np.where(certified, jac[2], 0.)
             lead = lead - normal * (normal @ lead) / max(1e-20, normal @ normal)
         scale = min(1., max(0., min(budget.joint_cap_rad,math.radians(.20))-1e-14)/max(1e-15, np.max(abs(lead))),
                     (budget.tcp_cap_m-budget.visual_lead_m)/max(1e-15, np.linalg.norm(jac @ lead)))
         t = np.clip(2*np.arange(1, len(rows)+1)/len(rows)-1, 0, 1)
         weights = t*t*(3-2*t) if mode == "endpoint_offset" else 16*t*t*(1-t)*(1-t)
-        reason = "no feasible nonzero compensation"
+        reason = "no feasible nonzero compensation on axes within the 0.8 degree gate"
+        success = "within supplied tracking interval"
+        if not np.all(certified):
+            axes = ", ".join(f"J{j + 1}" for j in np.flatnonzero(~certified))
+            success = f"certified axes only; nominal held on uncertified axes [{axes}]"
         for factor in (1., .5, .25, .125):
             candidate = nominal.copy()
             candidate[:, :7] += weights[:, None] * lead * scale * factor
+            if mode == "preload_return":
+                candidate[-1] = nominal[-1]
+            if np.array_equal(candidate, nominal):
+                break
             try:
                 changed = np.sign(terminal_direction(np.vstack([budget.anchor, candidate]))) != np.sign(terminal_direction(np.vstack([budget.anchor, nominal])))
                 # A reversal can flip rather than erase a directional lag. Cover both signs.
                 lag=estimate.lag_rad if estimate.lag_rad is not None else abs(estimate.directional_rad)
                 alternate = abs(vector(estimate.bias_rad,7)) + vector(lag,7) + radius
                 interval = np.where(changed, np.maximum(alternate,worst),worst)
-                if np.any(interval > math.radians(.8)-budget.eps_rad):
+                if np.any(certified & (interval > gate)):
                     raise ValueError("changed terminal direction cannot certify 0.8 degree gate")
                 validate_candidate(nominal, candidate, limits, geometry, budget, interval)
-                return CompensationResult(True, candidate, "within supplied tracking interval", scale * factor)
+                return CompensationResult(True, candidate, success, scale * factor)
             except ValueError as exc:
                 reason = str(exc)
         return CompensationResult(False, None, reason)
@@ -326,6 +393,12 @@ def shape_transfer(document: dict, limits: np.ndarray, options: ShapingOptions |
     segments = list(document["segments"])
     nominal = np.asarray(segments[3]["points"])
     anchor = np.asarray(segments[2]["points"][-1])
+    # The demonstrations can enter transfer with a first target just over 2°.
+    # Subdivide that same line so the shaping budget's entry rule still holds.
+    entry_steps = math.ceil(np.max(abs(nominal[0, :7] - anchor[:7])) / math.radians(2))
+    if entry_steps > 1:
+        bridge = np.linspace(anchor, nominal[0], entry_steps + 1)[1:-1]
+        nominal = np.vstack((bridge, nominal))
     direction = terminal_direction(np.vstack([anchor, nominal]))
     budget = Budget(anchor, anchor, "transfer", visual_lead_m=options.visual_lead_m)
     est = predict_residual(nominal[-1,:7], direction, "held", options.profile)
@@ -336,4 +409,6 @@ def shape_transfer(document: dict, limits: np.ndarray, options: ShapingOptions |
     following = np.asarray(segments[4]["points"])
     validate_candidate(following, following, limits, options.geometry,
                        replace(budget, anchor=result.rows[-1], measured_start=result.rows[-1], phase="place"))
-    return {**document, "segments": segments, "source": {**document["source"], "feedforward": options.mode}}
+    return {**document, "segments": segments, "source": {
+        **document["source"], "feedforward": options.mode, "feedforward_reason": result.reason,
+    }}

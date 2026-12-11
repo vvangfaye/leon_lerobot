@@ -1,4 +1,8 @@
-"""Register the live 640x480 head frame to EP81 frame 0 (arm at the EP81 start pose).
+"""Register the live 640x480 head frame to the EP81 1280x720 camera.
+
+For tray metrology use register_tray or --tray-landmarks. Only surveyed stationary
+table/mount landmarks determine the live camera pose. The four independently labelled
+rim corners measure tray motion in the right arm base frame.
 
 The live mode is a 4:3 crop of the 16:9 field and the camera was re-tilted after EP81, so a live
 pixel first becomes a 1280x720 pixel (``SCALE`` and ``CROP_X``) and is then mapped by a homography
@@ -16,13 +20,14 @@ from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 from scipy.optimize import least_squares
 
-from head_camera import CALIBRATION, load
+from head_camera import CALIBRATION, HEIGHT, WIDTH, HeadCamera, load
 
 ROOT = Path(__file__).resolve().parents[2]
 REFERENCE = ROOT / "outputs/robot_harness/code_policy/reference/body_head_0.jpg"
@@ -33,6 +38,206 @@ SCALE, CROP_X = 1.5, 160.0
 # Tray top-face corners, clockwise from the back left: live 640x480 and EP81 1280x720 pixels.
 TRAY_LIVE = np.float32([[195, 70], [331, 74], [328, 210], [191, 210]])
 TRAY_REF = np.float32([[468, 64], [678, 86], [659, 296], [448, 274]])
+TRAY_TOP_Z_M = 0.058  # absolute base-frame Z at the physical rim
+
+
+@dataclass(frozen=True)
+class TrayOffset:
+    """Reference -> live in base XY. Rotate about the reference rim centroid, then translate."""
+
+    pivot_xy_m: tuple[float, float]
+    dx_m: float
+    dy_m: float
+    dyaw_deg: float
+
+
+@dataclass(frozen=True)
+class TrayRegistration:
+    reason: str
+    camera_rms_px: float | None = None  # raw 640x480 live pixels, over all fixed pairs
+    camera_turn_deg: float | None = None
+    box_rms_mm: float | None = None  # Euclidean residual over all four corner pairs
+    offset: TrayOffset | None = None  # populated only after both gates pass
+
+    @property
+    def accepted(self) -> bool:
+        return self.offset is not None
+
+
+def _pixels(values: np.ndarray, size: tuple[int, int], name: str) -> np.ndarray:
+    points = np.asarray(values, dtype=np.float64)
+    if (points.ndim != 2 or points.shape[1] != 2 or not np.isfinite(points).all()
+            or (points < 0).any() or (points >= size).any()):
+        raise ValueError(f"invalid {name} pixels")
+    return points
+
+
+def _plane_points(camera: HeadCamera, pixels: np.ndarray, heights: np.ndarray | float) -> np.ndarray:
+    z = np.broadcast_to(heights, (len(pixels),))
+    if not np.isfinite(z).all() or (z >= camera.position[2]).any():
+        raise ValueError("invalid base-frame landmark height")
+    points = np.array([camera.pixel_to_plane(*uv, h) for uv, h in zip(pixels, z, strict=True)])
+    if not np.isfinite(points).all() or ((points - camera.position) @ camera.rotation[2] <= 0).any():
+        raise ValueError("landmark plane is behind camera")
+    return points
+
+
+def register_tray(
+    camera: HeadCamera, *, fixed_ref_px: np.ndarray, fixed_live_px: np.ndarray, fixed_z_m: np.ndarray | float,
+    tray_ref_px: np.ndarray, tray_live_px: np.ndarray,
+    max_camera_rms_px: float = 2.0, max_box_rms_mm: float = 2.0,
+) -> TrayRegistration:
+    """Fit a fixed-intrinsics camera pose, then a tray SE(2). No image/file/device I/O.
+
+    Supply corresponding surveyed *stationary* points and their base-frame heights.
+    Both rim lists must start at the same physical corner and follow the same perimeter order.
+    Intrinsics assume the calibrated pinhole and the existing SCALE/CROP_X acquisition mode.
+    RMS measures fit consistency, conditional on these inputs and the reference calibration.
+    """
+    rms = turn = box_rms = None
+    try:
+        if not np.isfinite([max_camera_rms_px, max_box_rms_mm]).all() or min(max_camera_rms_px, max_box_rms_mm) <= 0:
+            raise ValueError("invalid RMS gate")
+        if not np.isfinite(camera.focal) or camera.focal <= 0 or camera.k1 != 0:
+            raise ValueError("expected calibrated pinhole intrinsics")
+        if (camera.rotation.shape != (3, 3) or camera.position.shape != (3,)
+                or not np.isfinite(camera.position).all()
+                or not np.allclose(camera.rotation @ camera.rotation.T, np.eye(3), atol=1e-6)
+                or not np.isclose(np.linalg.det(camera.rotation), 1.0)):
+            raise ValueError("invalid reference camera extrinsics")
+        ref = _pixels(fixed_ref_px, (WIDTH, HEIGHT), "fixed reference")
+        live = _pixels(fixed_live_px, (640, 480), "fixed live")
+        rim_ref = _pixels(tray_ref_px, (WIDTH, HEIGHT), "reference rim")
+        rim_live = _pixels(tray_live_px, (640, 480), "live rim")
+        if ref.shape != live.shape or len(ref) < 6:
+            raise ValueError("need at least six paired fixed landmarks")
+        areas = []
+        for points, corners, scale in ((ref, rim_ref, SCALE), (live, rim_live, 1.0)):
+            if len(np.unique(points, axis=0)) != len(points):
+                raise ValueError("duplicate fixed landmarks")
+            # Minor-axis RMS spread in raw live-pixel units. Collinear/clustered
+            # markers can have tiny fit error and still extrapolate badly at the tray.
+            spread = np.linalg.svd((points - points.mean(0)) / scale, compute_uv=False)
+            if spread[-1] / np.sqrt(len(points)) < 8.0:
+                raise ValueError("insufficient fixed landmark spread")
+            contour = corners.astype(np.float32)
+            if len(corners) != 4 or not cv2.isContourConvex(contour):
+                raise ValueError("need four distinct convex perimeter corners")
+            rim_spread = np.linalg.svd((corners - corners.mean(0)) / scale, compute_uv=False)
+            if rim_spread[-1] / 2 < 8.0:
+                raise ValueError("insufficient rim corner spread")
+            areas.append(cv2.contourArea(contour, oriented=True))
+            if any(cv2.pointPolygonTest(contour, tuple(p), False) >= 0 for p in points):
+                raise ValueError("fixed landmark overlaps the tray")
+        if areas[0] * areas[1] <= 0:
+            raise ValueError("inconsistent rim corner order")
+
+        world = _plane_points(camera, ref, fixed_z_m)
+        f = camera.focal / SCALE
+        intrinsic = np.array([[f, 0, (WIDTH / 2 - CROP_X) / SCALE], [0, f, HEIGHT / (2*SCALE)], [0, 0, 1.]])
+        ok, rvec, tvec = cv2.solvePnP(
+            world, live, intrinsic, None, cv2.Rodrigues(camera.rotation)[0],
+            (-camera.rotation @ camera.position).reshape(3, 1), useExtrinsicGuess=True,
+        )
+        if not ok:
+            raise ValueError("fixed landmark pose fit failed")
+        rotation = cv2.Rodrigues(rvec)[0]
+        position = (-rotation.T @ tvec).ravel()
+        if not np.isfinite(position).all() or ((world - position) @ rotation[2] <= 0).any():
+            raise ValueError("invalid live camera pose")
+        projected = cv2.projectPoints(world, rvec, tvec, intrinsic, None)[0].reshape(-1, 2)
+        rms = float(np.sqrt(np.mean(np.sum((projected - live)**2, axis=1))))
+        turn = float(np.degrees(np.linalg.norm(cv2.Rodrigues(rotation @ camera.rotation.T)[0])))
+        if not np.isfinite([rms, turn]).all() or rms > max_camera_rms_px:
+            raise ValueError("camera reprojection RMS exceeds gate")
+
+        live_camera = HeadCamera(rotation, position, camera.focal)
+        src = _plane_points(camera, rim_ref, TRAY_TOP_Z_M)[:, :2]
+        dst = _plane_points(live_camera, rim_live * SCALE + [CROP_X, 0.], TRAY_TOP_Z_M)[:, :2]
+        pivot, centre = src.mean(0), dst.mean(0)
+        x, y = src - pivot, dst - centre
+        # Proper planar rotation: the least-squares optimum uses all four
+        # dot and signed cross products, with no free scale or reflection.
+        angle = np.arctan2(np.sum(x[:, 0]*y[:, 1] - x[:, 1]*y[:, 0]), np.sum(x*y))
+        rotation_xy = _rotation_xy(angle)
+        residual = x @ rotation_xy.T - y
+        box_rms = float(1000 * np.sqrt(np.mean(np.sum(residual**2, axis=1))))
+        if not np.isfinite(box_rms) or box_rms > max_box_rms_mm:
+            raise ValueError("tray rigid-fit RMS exceeds gate")
+        dx, dy = centre - pivot
+        offset = TrayOffset(tuple(pivot), float(dx), float(dy), float(np.degrees(angle)))
+        return TrayRegistration("accepted", rms, turn, box_rms, offset)
+    except (ValueError, TypeError, cv2.error, np.linalg.LinAlgError) as exc:
+        return TrayRegistration(str(exc), rms, turn, box_rms)
+
+
+def _rotation_xy(angle_rad: float) -> np.ndarray:
+    c, s = np.cos(angle_rad), np.sin(angle_rad)
+    return np.array([[c, -s], [s, c]])
+
+
+def transform_tray_obstacles(
+    registration: TrayRegistration, walls: np.ndarray, partitions: np.ndarray = (),
+) -> list[list[list[float]]]:
+    """Return geometry.boxes from nominal base-frame AABBs. Transform once from the reference.
+
+    Enclose every rotated vertex. Raise legacy low rail tops to the surveyed 58 mm,
+    preserve higher obstacles and the surveyed Z extents of internal foam partitions.
+    """
+    offset = registration.offset
+    if offset is None:
+        raise ValueError(f"tray registration rejected: {registration.reason}")
+    pivot = np.asarray(offset.pivot_xy_m)
+    rot = _rotation_xy(np.radians(offset.dyaw_deg))
+    boxes = []
+    for group, is_wall in ((walls, True), (partitions, False)):
+        bounds = np.asarray(group, dtype=float)
+        if not is_wall and len(bounds) == 0:
+            continue
+        if bounds.ndim != 3 or bounds.shape[1:] != (2, 3) or not len(bounds) or not np.isfinite(bounds).all():
+            raise ValueError("expected finite low/high XYZ obstacle bounds")
+        for low, high in bounds:
+            if (low >= high).any():
+                raise ValueError("empty obstacle bounds")
+            centre = ((low[:2] + high[:2])/2 - pivot) @ rot.T + pivot + [offset.dx_m, offset.dy_m]
+            half = np.abs(rot) @ ((high[:2] - low[:2])/2)
+            top = max(TRAY_TOP_Z_M, high[2]) if is_wall else high[2]
+            boxes.append([np.r_[centre - half, low[2]].tolist(), np.r_[centre + half, top].tolist()])
+    return boxes
+
+
+@dataclass(frozen=True)
+class TransitClearance:
+    required_measured_z_m: float
+    planned_margin_m: float
+    measured_margin_m: float | None
+
+    @property
+    def accepted(self) -> bool:
+        return self.planned_margin_m >= 0 and (self.measured_margin_m is None or self.measured_margin_m >= 0)
+
+
+def check_high_transit(
+    planned_tip_z_m: np.ndarray, *, measured_tip_z_m: np.ndarray | None = None,
+    sag_allowance_m: float = .015, obstacle_top_z_m: float = TRAY_TOP_Z_M,
+) -> TransitClearance:
+    """Screen minimum fingertip Z across the supplied transit path or feedback samples.
+
+    Keep at least 100 mm measured Z and 15 mm above the tallest obstacle.
+    A plan must cover the additional sag allowance; it cannot certify unobserved motion.
+    """
+    if not np.isfinite([sag_allowance_m, obstacle_top_z_m]).all() or sag_allowance_m < 0:
+        raise ValueError("invalid transit height budget")
+    floor = max(.100, max(TRAY_TOP_Z_M, obstacle_top_z_m) + .015)
+
+    def minimum(z: np.ndarray) -> float:
+        z = np.atleast_1d(np.asarray(z, dtype=float))
+        if z.ndim != 1 or not z.size or not np.isfinite(z).all():
+            raise ValueError("expected finite lowest-tip Z samples")
+        return float(z.min())
+
+    return TransitClearance(floor, minimum(planned_tip_z_m) - (floor + sag_allowance_m),
+                            None if measured_tip_z_m is None else minimum(measured_tip_z_m) - floor)
 
 
 def correspondences(reference: np.ndarray, live: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -121,15 +326,29 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, default=REFERENCE)
     parser.add_argument("--live", type=Path, default=LIVE_FRAME)
-    parser.add_argument("--output", type=Path, default=REGISTRATION)
+    parser.add_argument("--tray-landmarks", type=Path,
+                        help="fit tray motion from fixed_ref_px, fixed_live_px, fixed_z_m, tray_ref_px, tray_live_px JSON")
+    parser.add_argument("--output", type=Path, help="legacy fit defaults to the stored homography; tray report to stdout")
     args = parser.parse_args()
+    if args.tray_landmarks is not None:
+        if args.output is not None and args.output.resolve() == REGISTRATION.resolve():
+            parser.error("a tray report cannot replace the legacy homography")
+        landmarks = json.loads(args.tray_landmarks.read_text())
+        result = register_tray(load(), **landmarks)
+        report = json.dumps({**asdict(result), "accepted": result.accepted}, indent=2, allow_nan=False)
+        if args.output:
+            args.output.write_text(report + "\n")
+        print(report)
+        if not result.accepted:
+            raise SystemExit(1)
+        return
     reference = cv2.imread(str(args.reference))
     live = cv2.imread(str(args.live))
     if reference is None or live is None:
         raise SystemExit("reference or live frame is missing")
     src, dst = correspondences(reference, live)
     _, _, report = fit(src, dst, load(CALIBRATION).focal)
-    args.output.write_text(json.dumps(report, indent=1))
+    (args.output or REGISTRATION).write_text(json.dumps(report, indent=1))
     print(json.dumps(report, indent=1))
 
 
