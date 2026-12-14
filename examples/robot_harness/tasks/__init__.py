@@ -1,0 +1,1 @@
+"""Declarative tabletop task plugins."""

@@ -233,7 +233,7 @@ def test_observe_reports_a_run_that_no_longer_awaits_a_decision(service) -> None
     assert fake.decisions == []
 
 
-@pytest.mark.parametrize("part_id", ["body", "ball"])
+@pytest.mark.parametrize("part_id", ["body", "ball", "flat", "fork", "bullet"])
 def test_verified_requires_six_real_facts_and_rechecks_ticket(service, tmp_path, monkeypatch, part_id):
     import numpy as np
     import drive_harness
@@ -249,7 +249,7 @@ def test_verified_requires_six_real_facts_and_rechecks_ticket(service, tmp_path,
     start = np.r_[np.zeros(7), .04]
     document, _ = hold_program(start, hold_jaw=.04, release_jaw=.06)
     document["task_id"] = part_id
-    if part_id == "ball":
+    if part_id != "body":
         document["source"]["scene_sha256"] = scene.fingerprint
     program = check(document, path=tmp_path / "hold.json")
     fake.events[0]["program"]["sha256"] = program.digest
@@ -258,7 +258,7 @@ def test_verified_requires_six_real_facts_and_rechecks_ticket(service, tmp_path,
     def harness():
         state = original()
         state["program"]["sha256"] = program.digest
-        if part_id == "ball":
+        if part_id != "body":
             state["program"]["task_id"] = part_id
         return state
 
@@ -280,6 +280,8 @@ def test_verified_requires_six_real_facts_and_rechecks_ticket(service, tmp_path,
     for changed in (dict(certificate=None), dict(scene=scene.bump_revision()), dict(observation_id="old")):
         with pytest.raises(StageError):
             send(facts, **changed)
+    with pytest.raises(StageError, match="unsupported part"):
+        send(facts, part_id="lid")
     with pytest.raises(StageError, match="task_id"):
         send(facts, part_id="body" if part_id=="ball" else "ball")
     assert not fake.decisions

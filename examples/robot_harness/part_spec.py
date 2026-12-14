@@ -57,7 +57,7 @@ class PartEstimate:
 
     def __post_init__(self) -> None:
         if (
-            self.part_id not in PART_SPECS
+            self.part_id not in KIT_PART_SPECS
             or type(self.ambiguous) is not bool
             or not all(isinstance(v, str) and v.strip() for v in (self.observation_id, self.source))
             or not np.isfinite(self.z_m)
@@ -139,6 +139,69 @@ PART_SPECS = MappingProxyType(
                 ),
             ),
             SlotSpec("ball", (0.01325, -0.00604), 0.06561, True),
+        ),
+    }
+)
+
+# PART_SPECS remains the two-part P1 API. This superset is in assembly order.
+# Measured carry widths in mm: EP28 f192:245 9.915–9.977, EP22 f160:280
+# 9.948–10.467, EP11 f165:244 17.301–17.367. Gates include a small drift allowance.
+# Pre-open and bite from observation.state and action respectively. XY from EP81
+# rim-plane pixels (591,237), (517,228), (643,206) relative to the reference centroid.
+# Offline clearance offsets (mm) relative to those optical seeds: flat (+8.63,+2.42),
+# fork (+10.59,+3.36). Fork and bullet have +8.5/+11.1 mm vertical standoff.
+# A collision-free waypoint is not evidence of support. Re-survey before hardware use.
+# The link7 sphere unions are engineering estimates from silhouettes, not surveyed CAD.
+KIT_PART_SPECS = MappingProxyType(
+    {
+        **PART_SPECS,
+        "flat": PartSpec(
+            "flat",
+            28,
+            GraspSpec(
+                "stem",
+                0.03660,
+                0.00548,
+                (0.009, 0.0115),
+                0.001,
+                PayloadEnvelope(
+                    ((0.0, -0.011, 0.0, 0.011), (0.0, 0.0, 0.0, 0.011), (0.0, 0.022, 0.0, 0.022))
+                ),
+            ),
+            SlotSpec("flat", (0.061, 0.029), 0.0625, True),
+        ),
+        "fork": PartSpec(
+            "fork",
+            22,
+            GraspSpec(
+                "stem",
+                0.03706,
+                0.003774,
+                (0.009, 0.0115),
+                0.001,
+                PayloadEnvelope(
+                    (
+                        (0.0, 0.012, 0.0, 0.011),
+                        (0.0, 0.0, 0.0, 0.011),
+                        (0.0, -0.013, 0.0, 0.011),
+                        *((0.0, y, z, 0.010) for z in (-0.016, 0.016) for y in (-0.014, -0.025, -0.036)),
+                    )
+                ),
+            ),
+            SlotSpec("fork", (0.060, -0.030), 0.070, True),
+        ),
+        "bullet": PartSpec(
+            "bullet",
+            11,
+            GraspSpec(
+                "barrel",
+                0.04704,
+                0.01603,
+                (0.0165, 0.0185),
+                0.0009,
+                PayloadEnvelope(tuple((0.0, y, 0.0, 0.012) for y in (-0.020, -0.010, 0.0, 0.010, 0.020))),
+            ),
+            SlotSpec("bullet", (0.02153, 0.06670), 0.083, True),
         ),
     }
 )

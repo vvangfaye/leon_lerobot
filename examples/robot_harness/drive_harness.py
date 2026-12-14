@@ -248,14 +248,14 @@ class Client:
                          facts: dict | None, certificate: SafetyCertificate, scene: TrayScene,
                          part_id: str = "body", timeout: float = 65.) -> dict:
         """Strict v1 entry. Recheck the exact ticket after any startup/event-log wait."""
-        from inference_platform.code_policy import REQUIREMENTS
+        from inference_platform.code_policy import CODE_TASKS, REQUIREMENTS
         from tray_scene import SafetyCertificate
 
         if (not observation_id or not isinstance(facts, dict) or set(facts) != set(FACTS)
                 or any(type(v) is not bool for v in facts.values())
                 or any(facts[k] is not v for k, v in REQUIREMENTS[phase].items())):
             raise StageError(phase, "missing or incompatible bound visual facts")
-        if not isinstance(certificate, SafetyCertificate) or part_id not in ("body", "ball"):
+        if not isinstance(certificate, SafetyCertificate) or not isinstance(part_id, str) or part_id not in CODE_TASKS:
             raise StageError(phase, "missing safety certificate or unsupported part")
 
         def verify(pending: dict) -> None:
