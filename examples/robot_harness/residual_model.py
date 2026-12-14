@@ -193,6 +193,25 @@ def fingertip_offsets(jaw: float, half_pad: float) -> np.ndarray:
 
 
 @dataclass(frozen=True)
+class PayloadEnvelope:
+    """Union of enclosing spheres (x, y, z, radius) in metres about the TCP, in link7 axes."""
+
+    spheres: tuple[tuple[float, float, float, float], ...]
+
+    def __post_init__(self) -> None:
+        rows = np.asarray(self.spheres, dtype=float)
+        if (rows.ndim != 2 or rows.shape[1] != 4 or not len(rows)
+                or not np.isfinite(rows).all() or np.any(rows[:, 3] <= 0)):
+            raise ValueError("expected finite TCP payload spheres with positive radii")
+        object.__setattr__(self, "spheres", tuple(map(tuple, rows.tolist())))
+
+    def lowest_z(self, q: np.ndarray) -> float:
+        p, r = flange_pose(vector(q, 7))
+        rows = np.asarray(self.spheres)
+        return float(p[2] + np.min((TOOL_CENTER + rows[:, :3]) @ r[2] - rows[:, 3]))
+
+
+@dataclass(frozen=True)
 class Geometry:
     table_z: float
     # Fixture boxes in the arm base frame, (low XYZ, high XYZ); model the rails, not the open slot.
@@ -201,6 +220,14 @@ class Geometry:
     pad_half_width: float = .005
     clearance_m: float = .001
     near_contact: bool = False
+    payload_spheres: tuple[tuple[float, float, float, float], ...] = ()
+    transit_floor_m: float | None = None  # planned tip and payload Z, including interpolation
+
+    def __post_init__(self) -> None:
+        if len(self.payload_spheres):
+            object.__setattr__(self, "payload_spheres", PayloadEnvelope(self.payload_spheres).spheres)
+        if self.transit_floor_m is not None and not math.isfinite(self.transit_floor_m):
+            raise ValueError("invalid high transit floor")
 
     def clearance(self, q: np.ndarray, jaw: float, *, joint_radius: np.ndarray | None = None,
                   jaw_radius: float = 0.) -> float:
@@ -218,6 +245,9 @@ class Geometry:
         proximal[:, :, 0] = PALM_END[0]
         finger_vertices = np.concatenate((proximal, distal), axis=1).reshape(16, 3)
         local = np.vstack((PALM_END, finger_vertices))
+        if self.payload_spheres:
+            spheres = np.asarray(self.payload_spheres)
+            local = np.vstack((local, TOOL_CENTER + spheres[:, :3]))
         points = np.vstack((origins, p + local @ r.T))
         radii = np.zeros_like(points)
         if joint_radius is not None:
@@ -228,14 +258,21 @@ class Geometry:
             offsets = np.r_[np.zeros(7), np.linalg.norm(local, axis=1)]
             radii = _point_radii(points, depth, offsets, origins, rotations[:, :, 2], delta)
         # Jaw motion shifts a finger by half the opening change, at any arm pose.
-        radii[8:] += .5 * jaw_radius
+        fingers = slice(8, 24)
+        radii[fingers] += .5 * jaw_radius
+        if self.payload_spheres:
+            radii[24:] += spheres[:, 3:4]
         low, high = points - radii, points + radii
         # Omit the fixed pedestal. Connect the moving origins and extend the
         # wrist envelope only as far as the drive housing's palm face.
         lo = np.minimum(low[:7], low[1:8]) - self.link_radius
         hi = np.maximum(high[:7], high[1:8]) + self.link_radius
-        lo = np.vstack((lo, low[8:].reshape(2, 8, 3).min(axis=1)))
-        hi = np.vstack((hi, high[8:].reshape(2, 8, 3).max(axis=1)))
+        lo = np.vstack((lo, low[fingers].reshape(2, 8, 3).min(axis=1), low[24:]))
+        hi = np.vstack((hi, high[fingers].reshape(2, 8, 3).max(axis=1), high[24:]))
+        if self.transit_floor_m is not None:
+            # Cover both faces of each swept finger prism, including the distal tips.
+            if low[fingers, 2].min() < self.transit_floor_m or np.any(low[24:, 2] < self.transit_floor_m):
+                raise ValueError("insufficient swept high transit height")
         gap = lo[:, 2].min() - self.table_z
         for box_low, box_high in self.boxes:
             box_low, box_high = vector(box_low, 3), vector(box_high, 3)
@@ -260,7 +297,9 @@ class Budget:
 
 
 def validate_candidate(nominal: np.ndarray, commanded: np.ndarray, limits: np.ndarray,
-                       geometry: Geometry, budget: Budget, error_box: np.ndarray | None = None) -> None:
+                       geometry: Geometry, budget: Budget, error_box: np.ndarray | None = None,
+                       *, min_margins: dict[str, float] | None = None,
+                       transit_edges: np.ndarray | None = None) -> None:
     """Reject the whole path if any swept collision envelope lacks clearance."""
     limits = checked_limits(np.asarray(limits, dtype=float))
     anchor, measured = vector(budget.anchor, 8), vector(budget.measured_start, 8)
@@ -294,7 +333,14 @@ def validate_candidate(nominal: np.ndarray, commanded: np.ndarray, limits: np.nd
         raise ValueError("negative uncertainty")
     previous = measured[:7]
     previous_jaw = measured[7]
-    for nom, cmd in zip(nominal, commanded, strict=True):
+    minimum = math.inf
+    local_geometry = geometry
+    if transit_edges is not None:
+        if transit_edges.shape != (len(commanded),) or transit_edges.dtype != bool:
+            raise ValueError("invalid transit edge mask")
+        local_geometry = replace(geometry, transit_floor_m=None)
+    for index, (nom, cmd) in enumerate(zip(nominal, commanded, strict=True)):
+        fixture = geometry if transit_edges is None or transit_edges[index] else local_geometry
         q = cmd[:7]
         for endpoint in (previous, q):
             if np.any(endpoint - box < limits[:, 0] + budget.margin_rad) or np.any(endpoint + box > limits[:, 1] - budget.margin_rad):
@@ -311,10 +357,21 @@ def validate_candidate(nominal: np.ndarray, commanded: np.ndarray, limits: np.nd
         joint_radius = box + abs(q - previous) / (2 * n)
         jaw_radius = abs(cmd[7] - previous_jaw) / (2 * n)
         for f in np.linspace(0., 1., n + 1):
-            if geometry.clearance(previous + f * (q - previous), previous_jaw + f * (cmd[7] - previous_jaw),
-                                  joint_radius=joint_radius, jaw_radius=jaw_radius) <= 0.:
+            jaw = previous_jaw + f * (cmd[7] - previous_jaw)
+            spread = jaw_radius
+            if fixture.payload_spheres:
+                # A loaded gripper can stay wider than its bite command for the entire move.
+                spread = max(spread, abs(measured[7] - jaw))
+            gap = fixture.clearance(previous + f * (q - previous), jaw,
+                                    joint_radius=joint_radius, jaw_radius=spread)
+            if not math.isfinite(gap) or gap <= 0.:
                 raise ValueError("insufficient swept link/fingertip clearance")
+            minimum = min(minimum, gap)
         previous, previous_jaw = q, cmd[7]
+    if min_margins is not None:
+        path = np.vstack((measured[:7], commanded[:, :7]))
+        joint = np.minimum(path - limits[:, 0], limits[:, 1] - path) - box
+        min_margins.update(clearance_m=minimum, joint_rad=float(joint.min()))
 
 
 @dataclass(frozen=True)

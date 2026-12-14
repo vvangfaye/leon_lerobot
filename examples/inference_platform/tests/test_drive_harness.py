@@ -231,3 +231,62 @@ def test_observe_reports_a_run_that_no_longer_awaits_a_decision(service) -> None
     fake.closed = True
     assert client.observe("too late") is None
     assert fake.decisions == []
+
+
+@pytest.mark.parametrize("part_id", ["body", "ball"])
+def test_verified_requires_six_real_facts_and_rechecks_ticket(service, tmp_path, monkeypatch, part_id):
+    import numpy as np
+    import drive_harness
+    from head_camera import load
+    from inference_platform.code_policy import JOINT_LIMITS
+    from live_registration import TrayOffset
+    from stage_program import check, hold_program
+    from tray_scene import RegistrationBundle, TrayScene
+
+    client, fake = service
+    reg = RegistrationBundle("accepted", 0., 0., 0., TrayOffset((0., 0.), 0., 0., 0.), load(), "survey", "a"*64)
+    scene = TrayScene(reg, -.003, (((-.5, -.5, .01), (-.49, -.3, .034)),) * 4)
+    start = np.r_[np.zeros(7), .04]
+    document, _ = hold_program(start, hold_jaw=.04, release_jaw=.06)
+    document["task_id"] = part_id
+    if part_id == "ball":
+        document["source"]["scene_sha256"] = scene.fingerprint
+    program = check(document, path=tmp_path / "hold.json")
+    fake.events[0]["program"]["sha256"] = program.digest
+    original = client.harness
+
+    def harness():
+        state = original()
+        state["program"]["sha256"] = program.digest
+        if part_id == "ball":
+            state["program"]["task_id"] = part_id
+        return state
+
+    monkeypatch.setattr(client, "harness", harness)
+    monkeypatch.setattr(drive_harness, "evaluation_for", lambda *args: pytest.fail("template used"))
+    facts = dict(object_supported=True, object_held=False, in_target=False, pose_acceptable=True,
+                 gripper_clear=False, gripper_released=False)
+    cert = scene.certify(program, "approach", start, JOINT_LIMITS, run_id="run-1", observation_id="obs-0", part_id=part_id)
+
+    def send(values, **overrides):
+        options = dict(observation_id="obs-0", scene=scene, certificate=cert, part_id=part_id)
+        return client.execute_verified("approach", "run-1", program.digest, facts=values,
+                                       **{**options, **overrides})
+
+    for bad in (None, {}, dict(facts, object_held="UNKNOWN"), dict(facts, gripper_clear=0),
+                dict(facts, in_target=True), dict(facts, extra=True)):
+        with pytest.raises(StageError, match="facts"):
+            send(bad)
+    for changed in (dict(certificate=None), dict(scene=scene.bump_revision()), dict(observation_id="old")):
+        with pytest.raises(StageError):
+            send(facts, **changed)
+    with pytest.raises(StageError, match="task_id"):
+        send(facts, part_id="body" if part_id=="ball" else "ball")
+    assert not fake.decisions
+    with pytest.raises(StageError, match="scene_changed"):
+        send(facts)
+    assert len(fake.decisions) == 1 and fake.chunks == 0
+    assert {key: fake.decisions[0]["evaluation"][key] for key in FACTS} == facts
+    fresh = scene.certify(program, "approach", start, JOINT_LIMITS, run_id="run-1", observation_id="obs-1", part_id=part_id)
+    send(facts, observation_id="obs-1", certificate=fresh)
+    assert len(fake.decisions) == 2 and fake.chunks == 1

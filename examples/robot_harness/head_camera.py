@@ -5,9 +5,8 @@
 (link4) and the ring of connector sockets on the wrist (link7). The camera is a pinhole with its
 principal point at the image centre, valid for the 1280x720 EP81 frames.
 
-The live head camera is 640x480 and was re-tilted after EP81. ``live_registration.py`` maps live
-pixels to EP81 pixels; that mapping is a homography of the table plane and is only reliable for
-points on the table.
+The live head camera is 640x480 and was re-tilted after EP81. A fitted live camera
+uses its native focal length and principal point, including the acquisition crop.
 """
 
 from __future__ import annotations
@@ -24,17 +23,19 @@ WIDTH, HEIGHT = 1280, 720
 
 @dataclass(frozen=True)
 class HeadCamera:
-    """Pinhole camera in the right arm base frame, for 1280x720 frames."""
+    """Pinhole camera in the right arm base frame. Defaults to EP81 pixel coordinates."""
 
     rotation: np.ndarray  # world -> camera; rows are image right, image down and forward
     position: np.ndarray
     focal: float  # pixels
     k1: float = 0.0  # radial distortion, zero for the solved calibration
+    principal_point: tuple[float, float] = (WIDTH / 2, HEIGHT / 2)
 
     def ray(self, u: float, v: float) -> np.ndarray:
-        """Unit direction of the ray through an EP81 pixel, in the base frame."""
-        x = (u - WIDTH / 2) / self.focal
-        y = (v - HEIGHT / 2) / self.focal
+        """Unit direction of the ray through a native pixel, in the base frame."""
+        cx, cy = self.principal_point
+        x = (u - cx) / self.focal
+        y = (v - cy) / self.focal
         if self.k1:
             scale = 1.0 + self.k1 * (x * x + y * y)
             x, y = x / scale, y / scale
@@ -42,14 +43,14 @@ class HeadCamera:
         return direction / np.linalg.norm(direction)
 
     def pixel_to_plane(self, u: float, v: float, z: float) -> np.ndarray:
-        """Where the ray through an EP81 pixel meets the horizontal plane at height ``z``."""
+        """Where the ray through a native pixel meets the horizontal plane at height ``z``."""
         direction = self.ray(u, v)
         if abs(direction[2]) < 1e-9:
             raise ValueError("ray is parallel to the plane")
         return self.position + (z - self.position[2]) / direction[2] * direction
 
     def project(self, point: np.ndarray) -> np.ndarray:
-        """EP81 pixel of a point given in the base frame."""
+        """Native pixel of a point given in the base frame."""
         camera = self.rotation @ (np.asarray(point, dtype=float) - self.position)
         if camera[2] <= 0:
             raise ValueError("point is behind the camera")
@@ -57,7 +58,7 @@ class HeadCamera:
         if self.k1:
             scale = 1.0 + self.k1 * (x * x + y * y)
             x, y = x * scale, y * scale
-        return np.array([WIDTH / 2 + self.focal * x, HEIGHT / 2 + self.focal * y])
+        return np.asarray(self.principal_point) + self.focal * np.array([x, y])
 
 
 def load(path: Path = CALIBRATION) -> HeadCamera:

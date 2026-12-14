@@ -13,6 +13,7 @@ from .motion import plan
 
 ROOT = Path(__file__).resolve().parents[3]
 BODY_PROGRAM = ROOT / "outputs/robot_harness/code_policy/body.json"
+CODE_TASKS = frozenset({"body", "ball", "flat", "fork", "bullet"})
 BODY_TASK = "Pick up the massage gun body, place it in its matching tray slot, open the gripper and retract."
 CONFIG = {"robot": "nero", "arms": "single", "space": "joint"}
 CAMERAS = {f"observation.images.{role}": role for role in ("head", "right", "left")}
@@ -105,9 +106,10 @@ class CodeProgram:
     source: dict
     start: np.ndarray
     segments: tuple[CodeSegment, ...]
+    task_id: str = "body"
 
     @classmethod
-    def load(cls, path: Path) -> CodeProgram:
+    def load(cls, path: Path, *, expected_task: str | None = None) -> CodeProgram:
         if path.stat().st_size > 256 * 1024:
             raise ValueError("Code Policy 轨迹文件超过 256 KB")
         raw = path.read_bytes()
@@ -116,11 +118,14 @@ class CodeProgram:
             not isinstance(data, dict)
             or type(data.get("version")) is not int
             or data["version"] != 1
-            or data.get("task_id") != "body"
+            or not isinstance(data.get("task_id"), str)
+            or data["task_id"] not in CODE_TASKS
             or data.get("units") != "rad,m"
             or not isinstance(data.get("source"), dict)
         ):
             raise ValueError("不支持的 Code Policy 任务或轨迹单位")
+        if expected_task is not None and data["task_id"] != expected_task:
+            raise ValueError("Code Policy 程序 task_id 与请求不匹配")
         rows = data.get("segments")
         if (
             not isinstance(rows, list)
@@ -158,10 +163,18 @@ class CodeProgram:
             segments.append(CodeSegment(row["phase"], (frames[0], frames[1]), points))
             anchor = points[-1]
         start.setflags(write=False)
-        return cls(path.resolve(), hashlib.sha256(raw).hexdigest(), data["source"], start, tuple(segments))
+        return cls(
+            path.resolve(),
+            hashlib.sha256(raw).hexdigest(),
+            data["source"],
+            start,
+            tuple(segments),
+            data["task_id"],
+        )
 
     def describe(self) -> dict:
         return {
+            "task_id": self.task_id,
             "path": str(self.path),
             "sha256": self.digest,
             "source": self.source,

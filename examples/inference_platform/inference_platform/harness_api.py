@@ -8,17 +8,26 @@ from typing import TYPE_CHECKING
 
 from flask import Flask, Response, jsonify, render_template, request
 
-from .code_policy import BODY_PROGRAM, BODY_TASK, CodeProgram
+from .code_policy import BODY_PROGRAM, BODY_TASK, CODE_TASKS, CodeProgram
 from .robot_harness import ROOT, TASK_CONFIG, decision_schema
 
 if TYPE_CHECKING:
     from .runtime import InferenceRuntime
 
 
+def _registered_program(task_id: str) -> CodeProgram:
+    if not isinstance(task_id, str) or task_id not in CODE_TASKS:
+        raise ValueError("未登记的 Code Policy 任务")
+    path = BODY_PROGRAM.with_name(f"{task_id}.json")
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        raise ValueError("缺少受控目录内的 Code Policy 轨迹文件")
+    return CodeProgram.load(path, expected_task=task_id)
+
+
 def catalog() -> dict:
     config = json.loads(TASK_CONFIG.read_text())
     try:
-        program = CodeProgram.load(BODY_PROGRAM).describe()
+        program = _registered_program("body").describe()
     except (OSError, KeyError, ValueError, TypeError):
         program = None
     return {
@@ -94,13 +103,11 @@ def register_harness_routes(app: Flask, engine: InferenceRuntime) -> None:
             if type(record) is not bool:
                 raise ValueError("record 必须为布尔值")
             if executor == "code":
-                if data["task_id"] != "body":
-                    raise ValueError("当前 Code Policy 轨迹只适用于主体入槽")
-                program = CodeProgram.load(BODY_PROGRAM)
+                program = _registered_program(data["task_id"])
                 if data.get("program_sha256") != program.digest:
                     raise ValueError("请重新检查当前 Code Policy 轨迹版本")
                 settings = {
-                    "task": BODY_TASK,
+                    "task": BODY_TASK if program.task_id == "body" else task,
                     "duration": data.get("duration", 300),
                     "record": record,
                     "harness": options,

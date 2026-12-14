@@ -19,6 +19,7 @@ The front right tray corner of the 2026-12-08 calibration disagrees with the SIF
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -58,6 +59,9 @@ class TrayRegistration:
     camera_turn_deg: float | None = None
     box_rms_mm: float | None = None  # Euclidean residual over all four corner pairs
     offset: TrayOffset | None = None  # populated only after both gates pass
+    live_camera: HeadCamera | None = None  # native 640x480 pixels
+    observation_id: str = ""
+    calibration_sha256: str = ""
 
     @property
     def accepted(self) -> bool:
@@ -86,6 +90,7 @@ def register_tray(
     camera: HeadCamera, *, fixed_ref_px: np.ndarray, fixed_live_px: np.ndarray, fixed_z_m: np.ndarray | float,
     tray_ref_px: np.ndarray, tray_live_px: np.ndarray,
     max_camera_rms_px: float = 2.0, max_box_rms_mm: float = 2.0,
+    observation_id: str | None = None,
 ) -> TrayRegistration:
     """Fit a fixed-intrinsics camera pose, then a tray SE(2). No image/file/device I/O.
 
@@ -96,6 +101,8 @@ def register_tray(
     """
     rms = turn = box_rms = None
     try:
+        if observation_id is not None and (not isinstance(observation_id, str) or not observation_id.strip()):
+            raise ValueError("invalid registration observation id")
         if not np.isfinite([max_camera_rms_px, max_box_rms_mm]).all() or min(max_camera_rms_px, max_box_rms_mm) <= 0:
             raise ValueError("invalid RMS gate")
         if not np.isfinite(camera.focal) or camera.focal <= 0 or camera.k1 != 0:
@@ -151,9 +158,9 @@ def register_tray(
         if not np.isfinite([rms, turn]).all() or rms > max_camera_rms_px:
             raise ValueError("camera reprojection RMS exceeds gate")
 
-        live_camera = HeadCamera(rotation, position, camera.focal)
+        live_camera = HeadCamera(rotation, position, f, principal_point=tuple(intrinsic[:2, 2]))
         src = _plane_points(camera, rim_ref, TRAY_TOP_Z_M)[:, :2]
-        dst = _plane_points(live_camera, rim_live * SCALE + [CROP_X, 0.], TRAY_TOP_Z_M)[:, :2]
+        dst = _plane_points(live_camera, rim_live, TRAY_TOP_Z_M)[:, :2]
         pivot, centre = src.mean(0), dst.mean(0)
         x, y = src - pivot, dst - centre
         # Proper planar rotation: the least-squares optimum uses all four
@@ -166,7 +173,16 @@ def register_tray(
             raise ValueError("tray rigid-fit RMS exceeds gate")
         dx, dy = centre - pivot
         offset = TrayOffset(tuple(pivot), float(dx), float(dy), float(np.degrees(angle)))
-        return TrayRegistration("accepted", rms, turn, box_rms, offset)
+        # A landmark set can be supplied offline without a platform ticket.
+        # Its content ID never substitutes for a motion decision's observation ID.
+        digest = hashlib.sha256()
+        for values in (camera.rotation, camera.position, intrinsic, world, live, src, dst, rotation, position):
+            digest.update(np.asarray(values, dtype="<f8").tobytes())
+        key = digest.hexdigest()
+        rotation.setflags(write=False)
+        position.setflags(write=False)
+        return TrayRegistration("accepted", rms, turn, box_rms, offset, live_camera,
+                                observation_id or f"landmarks-{key}", key)
     except (ValueError, TypeError, cv2.error, np.linalg.LinAlgError) as exc:
         return TrayRegistration(str(exc), rms, turn, box_rms)
 
@@ -335,7 +351,8 @@ def main() -> None:
             parser.error("a tray report cannot replace the legacy homography")
         landmarks = json.loads(args.tray_landmarks.read_text())
         result = register_tray(load(), **landmarks)
-        report = json.dumps({**asdict(result), "accepted": result.accepted}, indent=2, allow_nan=False)
+        report = json.dumps({**asdict(result), "accepted": result.accepted}, indent=2, allow_nan=False,
+                            default=lambda array: array.tolist())
         if args.output:
             args.output.write_text(report + "\n")
         print(report)

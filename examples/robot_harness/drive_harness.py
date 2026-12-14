@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import shutil
@@ -23,8 +24,12 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from tray_scene import SafetyCertificate, TrayScene
 
 BASE = "http://127.0.0.1:7862"
 ROOT = Path(__file__).resolve().parents[2]
@@ -239,8 +244,41 @@ class Client:
             raise StageError("identity","unknown_run_or_program")
         return state
 
+    def execute_verified(self, phase: str, expected_run: str, digest: str, *, observation_id: str,
+                         facts: dict | None, certificate: SafetyCertificate, scene: TrayScene,
+                         part_id: str = "body", timeout: float = 65.) -> dict:
+        """Strict v1 entry. Recheck the exact ticket after any startup/event-log wait."""
+        from inference_platform.code_policy import REQUIREMENTS
+        from tray_scene import SafetyCertificate
+
+        if (not observation_id or not isinstance(facts, dict) or set(facts) != set(FACTS)
+                or any(type(v) is not bool for v in facts.values())
+                or any(facts[k] is not v for k, v in REQUIREMENTS[phase].items())):
+            raise StageError(phase, "missing or incompatible bound visual facts")
+        if not isinstance(certificate, SafetyCertificate) or part_id not in ("body", "ball"):
+            raise StageError(phase, "missing safety certificate or unsupported part")
+
+        def verify(pending: dict) -> None:
+            if (pending.get("run_id") != expected_run or pending.get("observation_id") != observation_id
+                    or (pending.get("next_stage") or {}).get("phase") != phase):
+                raise StageError(phase, "stale observation")
+            try:
+                certificate.assert_valid(scene, program_sha256=digest, part_id=part_id, phase=phase,
+                                         run_id=expected_run, observation_id=observation_id,
+                                         start_state=pending.get("state"))
+            except ValueError as exc:
+                raise StageError(phase, str(exc)) from exc
+
+        state = self.owned(expected_run, digest)
+        if state["program"].get("task_id", "body") != part_id:
+            raise StageError(phase, "task_id does not match certified part")
+        verify(state.get("pending") or {})
+        return self.execute_until(phase, expected_run, digest, timeout=timeout, facts=dict(facts),
+                                  expected_observation=observation_id, before_submit=verify)
+
     def execute_until(self, phase: str, expected_run: str, digest: str, *, timeout: float = 65.,
-                      expected_observation: str | None = None, reason: str | None = None, facts: dict | None = None) -> dict:
+                      expected_observation: str | None = None, reason: str | None = None, facts: dict | None = None,
+                      before_submit: Callable[[dict], None] | None = None) -> dict:
         """One submission per observation. Only an explicit discard permits a new submission."""
         now = time.monotonic()
         deadline = now + timeout
@@ -284,11 +322,15 @@ class Client:
                 if any(e.get("event")=="decision" and e.get("decision",{}).get("observation_id")==obs
                        for e in events):
                     continue
-                evaluation=evaluation_for(phase,reason or f"checked {phase}")
-                if facts is not None:
+                if facts is None:
+                    evaluation=evaluation_for(phase,reason or f"checked {phase}")
+                else:
                     if not expected_observation or set(facts)!=set(FACTS) or any(type(v) is not bool for v in facts.values()):
                         raise StageError(phase,"missing bound visual facts")
-                    evaluation.update(facts)
+                    evaluation = dict(facts, stage=STAGE_OF[phase], failure="none", confidence=.9,
+                                      reason=reason or f"checked {phase}")
+                if before_submit is not None:
+                    before_submit(pending)
                 body = decision_body(expected_run,obs,"run_code",evaluation)
                 try:
                     self.post("/api/harness/decision",body)
@@ -312,7 +354,8 @@ class Client:
             return False
         return True
 
-    def confirm(self, reason: str, attempts: int = 8, *, expected_run: str | None = None, digest: str | None = None) -> dict | None:
+    def confirm(self, reason: str, attempts: int = 8, *, expected_run: str | None = None, digest: str | None = None,
+                observed_facts: Callable[[dict], dict | None] | None = None) -> dict | None:
         """Submit one completion confirmation against a fresh observation."""
         for attempt in range(1, attempts + 1):
             state = self.wait_pending()
@@ -322,7 +365,14 @@ class Client:
             if expected_run and (state.get("run_id") != expected_run or (state.get("program") or {}).get("sha256") != digest):
                 raise StageError("finish","unknown_run")
             observation_id = state["pending"]["observation_id"]
-            body = decision_body(state["run_id"], observation_id, "finish", finish_evaluation(reason))
+            if observed_facts is not None:
+                facts = observed_facts(state["pending"])
+                if not isinstance(facts, dict) or set(facts) != set(FACTS) or any(facts[k] is not v for k, v in FINISH.items()):
+                    raise StageError("finish", "missing bound completion facts")
+                evaluation = dict(facts, stage="complete", failure="none", confidence=.88, reason=reason)
+            else:
+                evaluation = finish_evaluation(reason)
+            body = decision_body(state["run_id"], observation_id, "finish", evaluation)
             if self.post("/api/harness/decision", body) is None:
                 return None
             deadline = time.monotonic() + 3.0

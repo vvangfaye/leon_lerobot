@@ -89,12 +89,14 @@ def test_owner_does_not_send_next_code_target_after_tracking_error():
         ArmMotion.send_code(motion, [0.0] * 8, lambda: None)
 
 
+@pytest.mark.parametrize("task_id", ["body", "ball"])
 def test_full_code_harness_executes_without_loading_a_policy_and_gates_release(
-    tmp_path, payload, monkeypatch
+    tmp_path, payload, monkeypatch, task_id
 ):
-    file = tmp_path / "body.json"
+    payload["task_id"] = task_id
+    file = tmp_path / f"{task_id}.json"
     file.write_text(json.dumps(payload))
-    monkeypatch.setattr(harness_api, "BODY_PROGRAM", file)
+    monkeypatch.setattr(harness_api, "BODY_PROGRAM", tmp_path / "body.json")
     inventory = {
         name: {"id": name, "kind": kind}
         for name, kind in (("can1", "arm"), ("headcam", "camera"), ("rightcam", "camera"))
@@ -133,7 +135,7 @@ def test_full_code_harness_executes_without_loading_a_policy_and_gates_release(
         headers = {"X-Platform-Request": "1"}
         start = {
             "executor": "code",
-            "task_id": "body",
+            "task_id": task_id,
             "revision": runtime.revision,
             "duration": 45,
             "program_sha256": CodeProgram.load(file).digest,
@@ -141,6 +143,7 @@ def test_full_code_harness_executes_without_loading_a_policy_and_gates_release(
         response = client.post("/api/harness/start", json=start, headers=headers)
         assert response.status_code == 200, response.json
         session = runtime.harness
+        assert session.program.task_id == task_id
 
         def next_observation(previous=None):
             wait_for(lambda: bool(session.pending) and session.pending["observation_id"] != previous)
@@ -172,3 +175,51 @@ def test_full_code_harness_executes_without_loading_a_policy_and_gates_release(
     finally:
         runtime.close()
         manager.close()
+
+
+def test_registered_paths_bind_exact_task_and_digest(tmp_path, payload, monkeypatch):
+    from flask import Flask
+
+    folder = tmp_path / "code_policy"
+    folder.mkdir()
+    monkeypatch.setattr(harness_api, "BODY_PROGRAM", folder / "body.json")
+    calls = []
+    engine = SimpleNamespace(start=lambda *args, program: calls.append((args, program)), status=lambda: {})
+    app = Flask(__name__)
+    harness_api.register_harness_routes(app, engine)
+    client = app.test_client()
+
+    def submit(task, digest, **extra):
+        return client.post(
+            "/api/harness/start",
+            json={"executor": "code", "task_id": task, "revision": 1, "program_sha256": digest, **extra},
+        )
+
+    for task in ("body", "ball", "flat", "fork", "bullet"):
+        path = folder / f"{task}.json"
+        path.write_text(json.dumps(dict(payload, task_id=task)))
+        digest = CodeProgram.load(path).digest
+        assert submit(task, digest).status_code == 200
+        args, loaded = calls.pop()
+        assert loaded.task_id == task and loaded.path == path and loaded.digest == digest
+        assert args[1]["task"] == (
+            harness_api.BODY_TASK if task == "body" else harness_api.catalog()["tasks"][task]
+        )
+        assert submit(task, "0" * 64).status_code == 409
+    for bad in ("lid", "../body", "unknown", "/tmp/ball", "ball.json", None, ["ball"]):
+        assert submit(bad, digest).status_code == 409
+    ball = folder / "ball.json"
+    good = CodeProgram.load(ball).digest
+    assert submit("ball", good, path=str(ball)).status_code == 409
+    external = tmp_path / "elsewhere.json"
+    ball.rename(external)
+    ball.symlink_to(external)
+    assert submit("ball", good).status_code == 409
+    ball.unlink()
+    ball.write_text(json.dumps(payload))
+    response = submit("ball", CodeProgram.load(ball).digest)
+    assert response.status_code == 409 and "task_id" in response.json["error"]
+    ball.write_text(json.dumps(dict(payload, task_id="lid")))
+    with pytest.raises(ValueError):
+        CodeProgram.load(ball)
+    assert not calls

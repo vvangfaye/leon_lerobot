@@ -741,3 +741,135 @@ def test_pad_refuses_unknown_or_incompatible_phase_facts(serve,tmp_path):
     with pytest.raises(drive_harness.StageError,match="incompatible"):
         auto.press_point(tuple(client.arm.slot),8)
     assert client.arm.moves==moves
+
+
+@pytest.fixture
+def registered_scene():
+    from head_camera import load
+    from live_registration import TrayOffset
+    from tray_scene import PayloadEnvelope, RegistrationBundle, TrayScene
+
+    reg = RegistrationBundle("accepted", .2, 3.76, .3, TrayOffset((-.36, -.33), -.007, -.0096, 1.),
+                             load(), "survey", "a"*64)
+    walls = (((-.5, -.47, .01), (-.48, -.22, .034)), ((-.34, -.47, .01), (-.32, -.22, .034)),
+             ((-.48, -.24, .01), (-.34, -.22, .034)), ((-.48, -.47, .01), (-.34, -.45, .034)))
+    return TrayScene(reg, -.003, walls, held_part=PayloadEnvelope(((.0, .02, .0, .005),)))
+
+
+def test_tray_cli_uses_native_pixels_and_registered_geometry(serve, registered_scene, monkeypatch, tmp_path):
+    from head_camera import load
+    from live_registration import CROP_X, SCALE, TRAY_REF
+
+    start, _ = serve
+    fake, _ = start(0.)
+    fixed = np.array([[x, y] for x in (275, 380, 835, 990) for y in (180, 445, 595)])
+    camera = load()
+    corners = np.array([camera.pixel_to_plane(*uv, .058) for uv in TRAY_REF])
+    moved = corners + [-.007, -.0096, 0.]
+    landmarks = tmp_path / "landmarks.json"
+    landmarks.write_text(json.dumps(dict(fixed_ref_px=fixed.tolist(), fixed_z_m=-.003,
+        fixed_live_px=((fixed - [CROP_X, 0]) / SCALE).tolist(), tray_ref_px=TRAY_REF.tolist(),
+        tray_live_px=((np.array([camera.project(x) for x in moved]) - [CROP_X, 0]) / SCALE).tolist())))
+    safety = tmp_path / "safety.json"
+    safety.write_text(json.dumps(dict(device_limits_rad=auto_pick_place.JOINT_LIMITS.tolist(),
+        geometry=dict(table_z=-.003, boxes=registered_scene.walls, payload_spheres=[[0, .02, 0, .005]]),
+        partitions=[[[-.41, -.34, .01], [-.40, -.32, .05]]])))
+    monkeypatch.setattr(auto_pick_place, "Client", lambda base: fake)
+    monkeypatch.setattr(auto_pick_place, "load_homography", lambda: pytest.fail("legacy map used"))
+    monkeypatch.setattr(auto_pick_place, "install", lambda *_: pytest.fail("installation"))
+    seen = []
+
+    def measure(gray, free, junction, **kwargs):
+        fitted = kwargs["camera"]
+        assert set(kwargs) == {"camera"}
+        np.testing.assert_allclose(fitted.pixel_to_plane(*free, .0195),
+                                   camera.pixel_to_plane(free[0]*SCALE+CROP_X, free[1]*SCALE, .0195), atol=1e-7)
+        return {"origin": [-.40, -.12], "yaw_deg": 10.}
+
+    def inspect(self, gun, resume):
+        assert gun == (-.40, -.12, 10.)
+        assert self.scene.registration.offset.dx_m == pytest.approx(-.007, abs=1e-7)
+        assert self.geometry.boxes[0][1][2] == .058 and len(self.geometry.boxes) == 5
+        assert self.geometry.boxes[0][0][0] == pytest.approx(-.507, abs=1e-7)
+        assert not self.geometry.payload_spheres and self.shaping.geometry.payload_spheres
+        seen.append(self.reference.digest)
+        return {}
+
+    monkeypatch.setattr(auto_pick_place, "measure_gun", measure)
+    monkeypatch.setattr(PickPlace, "pick", inspect)
+    monkeypatch.setattr(sys, "argv", ["auto_pick_place", "--tray-landmarks", str(landmarks),
+        "--safety-config", str(safety), "--feedforward", "preload_return", "pick", "--workdir", str(tmp_path),
+        "--live-free", "510", "200", "--live-junction", "466", "130"])
+    auto_pick_place.main()
+    assert seen == [CodeProgram.load(REFERENCE).digest] and not fake.decisions
+
+
+def test_registered_execution_cannot_fall_back_to_template(serve, registered_scene, tmp_path, monkeypatch):
+    start, _ = serve
+    fake, _ = start(0., deadband_deg=0.)
+    work = tmp_path / "owned"
+    opts = dict(scene=registered_scene, device_limits=auto_pick_place.JOINT_LIMITS)
+    driver = PickPlace(fake, work, **opts)
+    q = fake.arm_state()
+    doc, _ = auto_pick_place.hold_program(q, hold_jaw=q[7], release_jaw=.060)
+    before = driver.run(doc, (), "hold")
+    with pytest.raises(drive_harness.StageError, match="facts"):
+        driver.execute("approach")
+    assert not fake.decisions
+    with pytest.raises(drive_harness.StageError, match="scene changed"):
+        PickPlace(fake, work)
+    with pytest.raises(drive_harness.StageError, match="scene changed"):
+        PickPlace(fake, work, scene=registered_scene.bump_revision(), device_limits=auto_pick_place.JOINT_LIMITS)
+    driver.phase_facts = lambda obs: dict(drive_harness.EVALUATION["approach"])
+    monkeypatch.setattr(drive_harness, "evaluation_for", lambda *a: pytest.fail("legacy template"))
+    fake.lose_receipt = True
+    sample = driver.pad_execute(before)
+    assert sample["observation_id"] != before["observation_id"]
+    assert len(fake.decisions) == 1 and fake.arm.moves == ["approach"]
+
+
+def test_registered_low_transfer_rejected_before_install(serve, registered_scene, tmp_path, monkeypatch):
+    start, _ = serve
+    fake, _ = start(0.)
+    driver = PickPlace(fake, tmp_path / "strict", scene=registered_scene, device_limits=auto_pick_place.JOINT_LIMITS)
+    monkeypatch.setattr(auto_pick_place, "install", lambda *_: pytest.fail("unsafe installation"))
+    fake.arm.joints = np.array([.67, 1.10, .21, .61, -.27, -.51, 1.43])
+    q = fake.arm_state()
+    doc, _ = auto_pick_place.hold_program(q, hold_jaw=q[7], release_jaw=.060)
+    for stage in doc["segments"][3:]:
+        stage["points"][0][0] += .01
+    with pytest.raises(ValueError, match="high transit"):
+        driver.run(doc, (), "low")
+    assert fake.run_id is None
+
+
+def test_registered_transfer_stops_on_low_feedback(serve, registered_scene, tmp_path, monkeypatch):
+    start, _ = serve
+    fake, _ = start(0., deadband_deg=0.)
+    driver = PickPlace(fake, tmp_path / "strict", scene=registered_scene, device_limits=auto_pick_place.JOINT_LIMITS,
+                       phase_facts=lambda obs: dict(drive_harness.EVALUATION[next_phase(fake.chunks)]))
+    q = fake.arm_state()
+    doc, _ = auto_pick_place.hold_program(q, hold_jaw=q[7], release_jaw=.060)
+    for stage in doc["segments"][3:]:
+        stage["points"][0][0] += .01
+    driver.run(doc, ("approach", "grasp", "lift"), "transfer_test")
+    original = fake.execute_verified
+    measured = [.875038274, .901008773, -.122085781, .920922980,
+                -.402263486, -.423155077, 1.200367646, .039096]
+
+    def low_endpoint(*args, **kwargs):
+        event = original(*args, **kwargs)
+        return {**event, "state": measured}
+
+    monkeypatch.setattr(fake, "execute_verified", low_endpoint)
+    with pytest.raises(drive_harness.StageError, match="below floor"):
+        driver.execute("transfer")
+    assert fake.closed and fake.arm.moves == ["approach", "grasp", "lift", "transfer"]
+    violation = json.loads(driver.owner_path.read_text())["high_transit_violation"]
+    assert violation == {
+        "run_id": fake.run_id,
+        "digest": fake.program.digest,
+        "observation_id": fake.pending["observation_id"],
+        "stamp": fake.pending["feedback_timestamps"]["can1"],
+        "measured": measured,
+    }

@@ -45,8 +45,9 @@ if str(HARNESS) not in sys.path:
 from adapt_code_policy import TOOL_CENTER, flange_pose, smoothstep, solve_near  # noqa: E402
 from drive_harness import BASE, FACTS, Client, StageError, install, next_phase, reconcile  # noqa: E402
 from gun_pose import gun_frame, load_gun_poses, measure as measure_gun  # noqa: E402
-from head_camera import load as load_camera  # noqa: E402
-from live_registration import load_homography, live_to_ep81  # noqa: E402
+from head_camera import HeadCamera, load as load_camera  # noqa: E402
+from live_registration import load_homography, live_to_ep81, register_tray  # noqa: E402
+from tray_scene import PayloadEnvelope, TrayScene, check_payload_high_transit  # noqa: E402
 from plan_pick_place import (  # noqa: E402
     SURVEY,
     grasp_frame,
@@ -467,6 +468,7 @@ class PickPlace:
         visual: Callable[[Observation], VisualCue | None] | None = None,
         max_intrusion_m: float = .002,
         phase_facts: Callable[[Observation], dict | None] | None = None,
+        scene: TrayScene | None = None,
     ) -> None:
         self.client, self.workdir = client, Path(workdir)
         self.workdir.mkdir(parents=True, exist_ok=True)
@@ -476,6 +478,13 @@ class PickPlace:
         self.limits = checked_limits(JOINT_LIMITS if device_limits is None else np.asarray(device_limits))
         if np.any(self.limits[:,0] >= self.limits[:,1]):
             raise ValueError("empty device/envelope intersection")
+        self.scene = scene
+        if scene is not None:
+            if device_limits is None:
+                raise ValueError("registered tray requires device limits")
+            geometry = scene.to_geometry(loaded=False)
+            if shaping is not None:
+                shaping = replace(shaping, geometry=scene.to_geometry())
         self.geometry, self.shaping, self.visual = geometry, shaping, visual
         self.phase_facts = phase_facts
         self.device_limits_known = device_limits is not None
@@ -486,6 +495,8 @@ class PickPlace:
             raise ValueError("invalid visual alignment budget")
         self.owner_path = self.workdir / "owner.json"
         self.owner = json.loads(self.owner_path.read_text()) if self.owner_path.exists() else {}
+        if self.owner and self.owner.get("scene_sha256") != (scene.fingerprint if scene else None):
+            raise StageError("session", "tray scene changed or missing")
         self.tolerance_mm, self.lead_mm = tolerance_mm, lead_mm
         self.timeout, self.duration, self.settle = timeout, duration, settle
         self.session_path = self.workdir / "session.json"
@@ -526,10 +537,33 @@ class PickPlace:
             run,digest=self.owner["run_id"],self.owner["digest"]
             state=self.client.owned(run,digest)
             pending=state.get("pending") or {}
+            if self.scene and (pending.get("next_stage") or {}).get("phase") != phase:
+                raise StageError(phase, "missing current stage observation")
             if (pending.get("next_stage") or {}).get("phase")==phase:
                 doc=CodeProgram.load(self.workdir/"programs"/f"{digest}.json")
                 if doc.digest!=digest:
                     raise StageError(phase,"archived program digest changed")
+                if self.scene is not None:
+                    obs = self.observation(self.evidence(pending))
+                    if observation_id is not None and observation_id != obs.observation_id:
+                        raise StageError(phase, "scene_changed")
+                    cert = self.scene.certify(doc, phase, obs.state, self.limits, run_id=run,
+                                              observation_id=obs.observation_id)
+                    facts = self.phase_facts(obs) if self.phase_facts else None
+                    event = self.client.execute_verified(
+                        phase, run, digest, observation_id=obs.observation_id, facts=facts,
+                        certificate=cert, scene=self.scene,
+                    )
+                    step = self.evidence(event)
+                    if "end_high_floor_m" in dict(cert.min_margins):
+                        geometry = self.scene.to_geometry(loaded=phase in ("lift", "transfer", "place"))
+                        end = doc.segments[PHASES.index(phase)].points[-1:]
+                        if not check_payload_high_transit(end, geometry, measured=np.array([step["measured"]])).accepted:
+                            self.owner["high_transit_violation"] = step
+                            self.atomic_write(self.owner_path, self.owner)
+                            self.stop_owned()
+                            raise StageError(phase, "measured high transit height below floor")
+                    return step
                 i=PHASES.index(phase)
                 anchor=doc.segments[i-1].points[-1] if i else doc.start
                 rows=doc.segments[i].points.copy()
@@ -573,10 +607,15 @@ class PickPlace:
             anchor = program.start
             measured = self.client.arm_state()
             for segment in program.segments:
-                validate_candidate(segment.points,segment.points,self.limits,self.geometry,
-                                   Budget(anchor,measured,segment.phase))
+                if self.scene is None:
+                    validate_candidate(segment.points,segment.points,self.limits,self.geometry,
+                                       Budget(anchor,measured,segment.phase))
+                else:
+                    self.scene.validate_stage(program, segment.phase, measured, self.limits)
                 anchor=measured=segment.points[-1]
         # Validation can take time, so recheck ownership before stopping or installing.
+        if self.scene and phases and self.phase_facts is None:
+            raise StageError("start", "registered execution requires bound phase facts")
         state = self.client.harness()
         if state and not state.get("closed"):
             if self.owner.get("run_id") != state.get("run_id"):
@@ -589,6 +628,8 @@ class PickPlace:
         install(archive)
         run_id = self.client.start_owned(program.digest, timeout=self.timeout,duration=self.duration)
         self.owner = {"run_id":run_id,"digest":program.digest}
+        if self.scene:
+            self.owner["scene_sha256"] = self.scene.fingerprint
         self.atomic_write(self.owner_path,self.owner)
         if self.session_path.exists():
             journal=self.load()
@@ -898,6 +939,8 @@ class PickPlace:
 
     def pad_execute(self, sample: dict) -> dict:
         obs=self.observation(sample)
+        if self.scene is not None:
+            return self.execute("approach", observation_id=obs.observation_id)
         facts=self.phase_facts(obs) if self.phase_facts else None
         if not facts or set(facts)!=set(FACTS) or any(facts.get(k) is not v for k,v in REQUIREMENTS["approach"].items()):
             raise StageError("approach","missing or incompatible bound visual facts for empty pad")
@@ -1065,7 +1108,12 @@ class PickPlace:
             raise StageError("finish","placement run already closed")
         for _ in range(4):
             self.client.owned(self.owner["run_id"],self.owner["digest"])
-            state = self.client.confirm(reason,expected_run=self.owner["run_id"],digest=self.owner["digest"])
+            kwargs = {}
+            if self.scene is not None:
+                if not self.phase_facts:
+                    raise StageError("finish", "missing bound completion facts")
+                kwargs["observed_facts"] = lambda pending: self.phase_facts(self.observation(self.evidence(pending)))
+            state = self.client.confirm(reason,expected_run=self.owner["run_id"],digest=self.owner["digest"], **kwargs)
             if state is None or state.get("closed"):
                 break
         if state is None:
@@ -1077,10 +1125,15 @@ class PickPlace:
         return self.save(session)
 
 
-def measured_gun(client: Client, workdir: Path, free: tuple[float, float], junction: tuple[float, float]) -> tuple[float, float, float]:
+def measured_gun(client: Client, workdir: Path, free: tuple[float, float], junction: tuple[float, float],
+                 *, live_camera: HeadCamera | None = None) -> tuple[float, float, float]:
     """Gun pose from a fresh head frame and the two annotated handle points."""
     frame = client.camera_frame("head", workdir / "head.jpg")
     gray = cv2.cvtColor(cv2.imread(str(frame)), cv2.COLOR_BGR2GRAY)
+    if live_camera is not None:
+        if gray.shape != (480, 640):
+            raise ValueError("registered head frame must be 640x480")
+        return gun_frame(measure_gun(gray, free, junction, camera=live_camera))
     return gun_frame(measure_gun(gray, free, junction, camera=load_camera(), to_ep81=live_to_ep81, homography=load_homography()))
 
 
@@ -1088,6 +1141,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default=BASE)
     parser.add_argument("--safety-config",type=Path,help="device limits in radians and calibrated fixture geometry")
+    parser.add_argument("--tray-landmarks", type=Path, help="surveyed fixed points and four independent 58 mm rim corners")
     parser.add_argument("--feedforward",choices=("off","endpoint_offset","preload_return"),default="off")
     parser.add_argument("--release-evidence",type=Path,help="visual assessment bound to run, digest and observation")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1132,11 +1186,25 @@ def main() -> None:
     if args.safety_config:
         cfg=json.loads(args.safety_config.read_text())
         geometry=Geometry(**cfg["geometry"])
+        if args.tray_landmarks:
+            registration = register_tray(load_camera(), **json.loads(args.tray_landmarks.read_text()))
+            payload = PayloadEnvelope(geometry.payload_spheres) if geometry.payload_spheres else None
+            scene = TrayScene(
+                registration, geometry.table_z, geometry.boxes, partitions=cfg.get("partitions", ()),
+                slots=tuple((slot["status"], slot.get("box")) for slot in cfg.get("slots", ())),
+                held_part=payload, revision=cfg.get("scene_revision", 0), link_radius=geometry.link_radius,
+                pad_half_width=geometry.pad_half_width, clearance_m=geometry.clearance_m,
+                near_contact=geometry.near_contact,
+            )
+            options["scene"] = scene
+            geometry = scene.to_geometry()
         options.update(geometry=geometry,device_limits=np.asarray(cfg["device_limits_rad"]),
                        max_intrusion_m=cfg.get("max_intrusion_m",.002))
         if args.feedforward!="off":
             profile=fit_residual_profile(Sample(**s) for s in cfg["residual_samples"]) if "residual_samples" in cfg else None
             options["shaping"]=ShapingOptions(geometry,args.feedforward,profile,visual_lead_m=cfg.get("visual_lead_m",0.))
+    elif args.tray_landmarks:
+        parser.error("--tray-landmarks requires --safety-config")
     elif args.feedforward!="off":
         parser.error("feedforward requires --safety-config")
     if args.release_evidence:
@@ -1165,7 +1233,9 @@ def run_command(args,parser,client: Client,options: dict) -> None:
             if args.gun_pose is not None:
                 gun = tuple(args.gun_pose)
             elif args.live_free is not None and args.live_junction is not None:
-                gun = measured_gun(client, args.workdir, tuple(args.live_free), tuple(args.live_junction))
+                scene = options.get("scene")
+                gun = measured_gun(client, args.workdir, tuple(args.live_free), tuple(args.live_junction),
+                                   live_camera=scene.registration.live_camera if scene else None)
             else:
                 parser.error("give --gun-pose, or --live-free and --live-junction")
             driver = PickPlace(client, args.workdir, reference=args.reference, tolerance_mm=args.tolerance_mm, lead_mm=args.lead_mm, **options)
