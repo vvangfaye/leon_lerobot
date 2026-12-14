@@ -170,11 +170,10 @@ def _compile(
     )
     p[2] += estimate.z_m - centre[2]
     pick = solve_near(pick_ref, p, r, bounds)[0]
-    offset = scene.registration.offset
-    rot = Rotation.from_euler("z", offset.dyaw_deg, degrees=True).as_matrix()
-    xy = np.asarray(offset.pivot_xy_m) + [offset.dx_m, offset.dy_m] + rot[:2, :2] @ spec.slot.tray_offset_xy_m
     place_ref = states[recipe.place, :7]
-    target, release_rot = tool_to_flange(np.r_[xy, spec.slot.slot_z_m], rot @ flange_pose(place_ref)[1])
+    target, release_rot = tool_to_flange(
+        scene.slot_target(spec.slot), scene.tray_rotation @ flange_pose(place_ref)[1]
+    )
     place = solve_near(place_ref, target, release_rot, bounds)[0]
     opened, bite = grip.open_width_m, grip.bite_command_m
     start = states[0]

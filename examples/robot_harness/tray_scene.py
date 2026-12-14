@@ -10,7 +10,7 @@ from enum import StrEnum
 
 import numpy as np
 from adapt_code_policy import TOOL_CENTER, flange_pose
-from inference_platform.code_policy import PHASES, CodeProgram
+from inference_platform.code_policy import PHASES, CodeProgram, retime
 from live_registration import (
     TRAY_TOP_Z_M,
     TransitClearance,
@@ -18,8 +18,20 @@ from live_registration import (
     check_high_transit,
     transform_tray_obstacles,
 )
-from residual_model import Budget, Geometry, PayloadEnvelope, fingertip_offsets, validate_candidate, vector
+from residual_model import MDH_LENGTHS, Budget, Geometry, PayloadEnvelope, fingertip_offsets, validate_candidate, vector
 from seating import lowest_tip
+from part_spec import PART_SPECS, TOP_RIM_XY_M, VERTICAL_BODY, SlotSpec
+from scipy.spatial.transform import Rotation
+
+
+class PreflightError(ValueError):
+    """All independent stage failures. No candidate program is released on failure."""
+
+    def __init__(self, task: str, failures: dict[str, str], margins: dict[str, dict[str, float]]):
+        self.failures = failures
+        self.margins = margins
+        detail = "; ".join(f"{phase}: {reason}" for phase, reason in failures.items())
+        super().__init__(f"{task} preflight rejected: {detail}")
 
 
 class SlotStatus(StrEnum):
@@ -62,6 +74,30 @@ def check_payload_high_transit(
         obstacle_top_z_m=top,
         measured_tip_z_m=None if measured is None else heights(measured),
     )
+
+
+def _supported_lift(path: np.ndarray, geometry: Geometry) -> np.ndarray | None:
+    """Prove lift-off against the table only. Bound deviation from each joint chord by M/8."""
+    spheres = np.asarray(geometry.payload_spheres).reshape(-1, 4)
+    pads = fingertip_offsets(path[:, 7].max(), geometry.pad_half_width)
+    local = TOOL_CENTER + np.vstack((pads, spheres[:, :3]))
+    radii = np.r_[np.zeros(len(pads)), spheres[:, 3]]
+    z = np.array([p[2] + local @ r[2] - radii - geometry.table_z
+                  for p, r in (flange_pose(row[:7]) for row in path)])
+    if z[0].min() > .004:
+        return None
+    if z[0].min() < -.001 or z[-1].min() <= geometry.clearance_m:
+        raise ValueError("invalid table support or incomplete lift-off")
+    # For linear q interpolation each link's second derivative is bounded by
+    # its length times the squared sum of upstream angular increments.
+    sweep = np.abs(np.diff(path[:, :7], axis=0)).sum(axis=1)
+    error = (MDH_LENGTHS.sum() + np.linalg.norm(local, axis=1).max()) * sweep**2 / 8
+    lower = np.minimum(z[1:], z[:-1]) - error[:, None]
+    peak = np.maximum.accumulate(z[:-1], axis=0)
+    if np.any(peak - lower + error[:, None] > .0005):
+        raise ValueError("downward dip during supported lift")
+    # Restore ordinary clearance as soon as the load has left the support.
+    return lower.min(axis=1) - np.where(z[:-1].min(axis=1) < .004, -.001, geometry.clearance_m)
 
 
 @dataclass(frozen=True)
@@ -127,6 +163,19 @@ class TrayScene:
         data = json.dumps(asdict(self), sort_keys=True, allow_nan=False, default=lambda a: a.tolist())
         return hashlib.sha256(data.encode()).hexdigest()
 
+    @property
+    def tray_rotation(self) -> np.ndarray:
+        return Rotation.from_euler("z", self.registration.offset.dyaw_deg, degrees=True).as_matrix()
+
+    def registered_xy(self, reference_xy: np.ndarray) -> np.ndarray:
+        offset = self.registration.offset
+        pivot = np.asarray(offset.pivot_xy_m)
+        return pivot + [offset.dx_m, offset.dy_m] + self.tray_rotation[:2, :2] @ (reference_xy - pivot)
+
+    def slot_target(self, slot: SlotSpec) -> np.ndarray:
+        reference = np.add(TOP_RIM_XY_M, slot.tray_offset_xy_m)
+        return np.r_[self.registered_xy(reference), slot.slot_z_m]
+
     def to_geometry(self, *, loaded: bool = True) -> Geometry:
         occupied = [box for _, box in self.slots if box is not None]
         boxes = transform_tray_obstacles(self.registration, self.walls, (*self.partitions, *occupied))
@@ -140,6 +189,53 @@ class TrayScene:
             self.near_contact,
             spheres,
         )
+
+    def program_geometry(self, program: CodeProgram, *, loaded: bool) -> Geometry:
+        """Reconstruct the same grasp-relative load during preflight and re-certification."""
+        geometry = self.to_geometry(loaded=loaded)
+        if not loaded:
+            return geometry
+        if program.task_id == "body" and program.source.get("vertical_body"):
+            if self.held_part != PART_SPECS["body"].grasp.payload_envelope:
+                raise ValueError("registered body requires reference payload")
+            return replace(geometry, payload_spheres=VERTICAL_BODY.spheres)
+        if program.task_id == "ball" and "payload_rotation" in program.source:
+            if self.held_part != PART_SPECS["ball"].grasp.payload_envelope:
+                raise ValueError("missing or mismatched ball payload")
+            rot = np.asarray(program.source["payload_rotation"], dtype=float)
+            if (rot.shape != (3, 3) or not np.allclose(rot.T @ rot, np.eye(3), atol=1e-7)
+                    or not np.isclose(np.linalg.det(rot), 1)):
+                raise ValueError("invalid payload rotation")
+            spheres = np.array(geometry.payload_spheres)
+            spheres[:, :3] = spheres[:, :3] @ rot.T
+            return replace(geometry, payload_spheres=tuple(map(tuple, spheres)))
+        return geometry
+
+    def validate_program(self, program: CodeProgram, limits: np.ndarray) -> dict[str, dict[str, float]]:
+        """Offline only. Check all seven stages from their nominal entries, including after a failure."""
+        if program.source.get("scene_sha256") != self.fingerprint:
+            raise ValueError("program requires its original scene")
+        grip = PART_SPECS[program.task_id].grasp
+        failures = {}
+        margins = {}
+        anchor = program.start
+        for segment in program.segments:
+            phase = segment.phase
+            measured = anchor.copy()
+            if phase in ("lift", "transfer", "place", "release"):
+                measured[7] = grip.observed_width_range_m[1]
+            try:
+                retime(segment, anchor, measured, limits, lambda: None)
+                result = self.validate_stage(program, phase, measured, limits)
+                if program.task_id == "ball" and phase == "transfer" and result["joint_rad"] < math.radians(3):
+                    raise ValueError("ball transfer joint margin below 3 degrees")
+                margins[phase] = result
+            except ValueError as exc:
+                failures[phase] = str(exc)
+            anchor = segment.points[-1]
+        if failures:
+            raise PreflightError(program.task_id, failures, margins)
+        return margins
 
     def validate_stage(
         self, program: CodeProgram, phase: str, measured: np.ndarray, limits: np.ndarray
@@ -155,7 +251,7 @@ class TrayScene:
             anchor = np.r_[start[:7], anchor[7]]
             rows[:, :7] = start[:7]
         loaded = phase in ("lift", "transfer", "place")
-        geometry = self.to_geometry(loaded=loaded)
+        geometry = self.program_geometry(program, loaded=loaded)
         if loaded and self.held_part is None and np.any(rows[:, :7] != start[:7]):
             raise ValueError("missing held payload for loaded motion")
         budget = Budget(anchor, start, phase, margin_rad=math.radians(2))
@@ -179,6 +275,13 @@ class TrayScene:
                     axis=1,
                 )
             lateral &= crossing
+            if phase in ("place", "retract"):
+                # A vertical column must remain within one 3 mm footprint. Do not
+                # allow many small steps to accumulate into an unguarded traverse.
+                tcp = xy[:, 0]
+                step_xy = np.linalg.norm(np.diff(xy, axis=0), axis=2).max(axis=1)
+                if np.linalg.norm(np.ptp(tcp, axis=0)) <= .003:
+                    lateral &= step_xy > .003
         if lateral.any():
             indices = np.flatnonzero(lateral)
             samples = path[np.union1d(indices, indices + 1)]
@@ -189,7 +292,9 @@ class TrayScene:
             if lateral[-1]:
                 margins["end_high_floor_m"] = transit.required_measured_z_m
             geometry = replace(geometry, transit_floor_m=transit.required_measured_z_m + 0.015)
-        validate_candidate(rows, rows, limits, geometry, budget, min_margins=margins, transit_edges=lateral)
+        support = _supported_lift(path, geometry) if phase == "lift" and len(spheres) and np.any(np.diff(path[:, :7], axis=0)) else None
+        validate_candidate(rows, rows, limits, geometry, budget, min_margins=margins,
+                           transit_edges=lateral, support_margins=support)
         return margins
 
     def certify(
@@ -207,8 +312,8 @@ class TrayScene:
             raise ValueError("missing motion identity")
         if program.task_id != part_id:
             raise ValueError("program task_id does not match part")
-        if part_id == "ball" and program.source.get("scene_sha256") != self.fingerprint:
-            raise ValueError("ball program requires its original certified scene")
+        if (part_id == "ball" or program.source.get("vertical_body")) and program.source.get("scene_sha256") != self.fingerprint:
+            raise ValueError("program requires its original certified scene")
         margins = self.validate_stage(program, phase, measured, limits)
         return SafetyCertificate(
             program.digest,

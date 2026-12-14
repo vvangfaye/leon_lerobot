@@ -19,11 +19,13 @@ import argparse
 import json
 import math
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 from inference_platform.code_policy import BODY_PROGRAM, JOINT_LIMITS, CodeProgram, checked_limits
 from scipy.spatial.transform import Rotation
+from scipy.optimize import least_squares
 
 HARNESS = Path(__file__).resolve().parent
 if str(HARNESS) not in sys.path:
@@ -39,6 +41,9 @@ from adapt_code_policy import (  # noqa: E402
     tool_to_flange,
     warp_targets,
 )
+from part_spec import PART_SPECS, VERTICAL_BODY
+from stage_program import check
+from tray_scene import TrayScene
 from residual_model import ShapingOptions, shape_transfer  # noqa: E402
 from gun_pose import GUN_POSES, ORIGIN_FROM_FREE, gun_frame, load_gun_poses  # noqa: E402
 
@@ -140,13 +145,90 @@ def above_seed(
     return min(pool, key=lambda c: float(np.max(np.abs(c[0] - base))))[0]
 
 
-def _tail(program: CodeProgram, p_f: np.ndarray, R_f: np.ndarray, gun_demo, gun_live, q_grasp: np.ndarray, limits: np.ndarray, table_z: float, radius: float):
+def _bridge_column(seed: np.ndarray, xyz: np.ndarray, orientation: np.ndarray, limits: np.ndarray,
+                   jaw: float, *, high_z: float = .230) -> np.ndarray:
+    """Bottom to top, fixed TCP XY. Relax rotation at altitude, never the bottom target."""
+    bounds = limits + np.deg2rad([3.05, -3.05])
+    if np.any(bounds[:, 0] >= bounds[:, 1]) or xyz[2] >= high_z:
+        raise ValueError("invalid bridge bounds or height")
+
+    def residual(q: np.ndarray, point: np.ndarray, rot: np.ndarray, prior: np.ndarray,
+                 weight: float) -> np.ndarray:
+        p, r = flange_pose(q)
+        return np.r_[p + r @ TOOL_CENTER - point, weight * Rotation.from_matrix(r @ rot.T).as_rotvec(),
+                     .0001 * (q - prior)]
+
+    high = np.r_[xyz[:2], high_z]
+    anchor = least_squares(residual, np.clip(seed, *bounds.T), bounds=bounds.T, gtol=1e-11,
+                           args=(high, orientation, seed, .001)).x
+    change = Rotation.from_matrix(flange_pose(anchor)[1] @ orientation.T).as_rotvec()
+    if np.linalg.norm(change) > np.deg2rad(15):
+        raise ValueError("bridge requires over 15 degrees of orientation relaxation")
+    soft = limits + np.deg2rad([2.1, -2.1])
+    rows = []
+    prev = seed
+    n = math.ceil((high_z - xyz[2]) / .003)
+    for f in np.linspace(0, 1, n + 1):
+        point = xyz + f * (high - xyz)
+        rot = Rotation.from_rotvec(change * f).as_matrix() @ orientation
+        # Regularize the redundant axis toward a continuous joint branch.
+        prior = prev + (anchor - prev) / (n + 1 - len(rows))
+        q = least_squares(residual, np.clip(prev, *soft.T), bounds=soft.T, gtol=1e-11,
+                          args=(point, rot, prior, .25), max_nfev=80).x
+        error = residual(q, point, rot, prior, 1.)
+        if np.linalg.norm(error[:3]) > .0001 or np.linalg.norm(error[3:6]) > np.deg2rad(.1):
+            raise ValueError(f"bridge column IK residual at TCP Z={point[2]*1000:.1f} mm")
+        rows.append(np.r_[q, jaw])
+        prev = q
+    return np.array(rows)
+
+
+def _registered_tail(program: CodeProgram, q_grasp: np.ndarray, target: tuple, limits: np.ndarray,
+                     scene: TrayScene) -> dict:
+    if scene.held_part != PART_SPECS["body"].grasp.payload_envelope:
+        raise ValueError("registered bridge requires the measured body payload")
+    bite = program.segments[1].points[-1, 7]
+    opened = program.segments[5].points[-1, 7]
+    p, r = flange_pose(q_grasp)
+    up = _bridge_column(q_grasp, p + r @ TOOL_CENTER, r, limits, bite)
+    p, r, _ = target
+    xyz = p + r @ TOOL_CENTER
+    xyz[:2] = scene.registered_xy(xyz[:2])
+    above_slot = _bridge_column(program.segments[4].points[-1, :7], xyz, scene.tray_rotation @ r,
+                                limits, bite)
+    transfer = joint_path(up[-1, :7], above_slot[-1, :7], bite, bite, max_step=1.)
+    retract = above_slot[1:].copy()
+    retract[:, 7] = opened
+    return dict(lift=up[1:], transfer=transfer, place=above_slot[-2::-1],
+                release=closing(above_slot[0, :7], bite, opened), retract=retract)
+
+
+def _finish(document: dict, limits: np.ndarray, shaping: ShapingOptions | None, scene: TrayScene | None) -> dict:
+    if scene is None:
+        return shape_transfer(document, limits, shaping)
+    document["source"].update(vertical_body=True, scene_sha256=scene.fingerprint,
+                              method="registered vertical TCP columns and high transfer")
+    if shaping is not None:
+        geometry = replace(scene.to_geometry(), payload_spheres=VERTICAL_BODY.spheres)
+        document = shape_transfer(document, limits, replace(shaping, geometry=geometry))
+    program = check(document, limits)
+    scene.validate_program(program, limits)
+    return document
+
+
+def _tail(program: CodeProgram, p_f: np.ndarray, R_f: np.ndarray, gun_demo, gun_live, q_grasp: np.ndarray, limits: np.ndarray, table_z: float, radius: float, scene: TrayScene | None):
     # A survey or hold program installed as body.json has one-point stages; warping it would give a
     # tail that only holds still, with the survey jaw as the bite.
     for phase in ("grasp", "lift", "transfer", "place"):
         if len(next(s for s in program.segments if s.phase == phase).points) < 2:
             raise ValueError(f"the reference program's {phase} stage is a hold; pass the EP81 program with --program")
     targets, info = warp_targets(program, p_f, R_f, gun_demo, gun_live, gun_z=table_z + radius)
+    if scene is not None:
+        # EP81 starts its lateral move below the registered 115 mm transit floor.
+        # Do not issue that unregistered tail even if its IK happens to converge.
+        if abs(table_z - scene.table_z) > 1e-6 or radius != RADIUS or abs(table_z - TABLE_Z) > 1e-6:
+            raise ValueError("unmodelled registered grasp geometry")
+        return _registered_tail(program, q_grasp, targets["place"][-1], limits, scene), {}, info
     segments, ik = solve_targets(targets, limits, q_grasp, TAIL)
     return segments, ik, info
 
@@ -174,6 +256,7 @@ def plan(
     survey: float = SURVEY,
     source: dict | None = None,
     shaping: ShapingOptions | None = None,
+    scene: TrayScene | None = None,
 ) -> tuple[dict, dict]:
     """Full program for the live gun pose, starting at ``start`` (7 joints)."""
     actual = checked_limits(JOINT_LIMITS if limits is None else np.asarray(limits, dtype=float))
@@ -192,7 +275,7 @@ def plan(
     q_survey = approach[-1, :7]
     descent = cartesian(q_survey, p_f + survey * up, R_f, p_f, R_f, actual)
     q_grasp = descent[-1, :7]
-    segments, ik, info = _tail(program, p_f, R_f, gun_demo, gun_live, q_grasp, actual, table_z, radius)
+    segments, ik, info = _tail(program, p_f, R_f, gun_demo, gun_live, q_grasp, actual, table_z, radius, scene)
     segments["approach"] = approach
     segments["grasp"] = np.vstack([descent, closing(q_grasp, OPEN, bite)])
     document, summary = assemble(
@@ -212,7 +295,9 @@ def plan(
             ),
         },
     )
-    document = shape_transfer(document, actual, shaping)
+    if scene is not None:
+        document["start"][7] = jaw_start
+    document = _finish(document, actual, shaping, scene)
     return document, _summary(
         document, summary, ik, info, segments,
         above_joints_deg=np.degrees(q_above).round(2).tolist(),
@@ -235,6 +320,7 @@ def plan_from_survey(
     survey: float = SURVEY,
     source: dict | None = None,
     shaping: ShapingOptions | None = None,
+    scene: TrayScene | None = None,
 ) -> tuple[dict, dict]:
     """Program that continues from the survey pose.
 
@@ -254,7 +340,7 @@ def plan_from_survey(
     ramp = smoothstep(np.arange(1, len(descent) + 1) / len(descent))
     descent[:, 7] = jaw_now + (open_jaw - jaw_now) * ramp
     q_grasp = descent[-1, :7]
-    segments, ik, info = _tail(program, p_f, R_f, gun_demo, gun_live, q_grasp, actual, table_z, radius)
+    segments, ik, info = _tail(program, p_f, R_f, gun_demo, gun_live, q_grasp, actual, table_z, radius, scene)
     segments["approach"] = np.vstack([lateral, descent])
     segments["grasp"] = closing(q_grasp, open_jaw, bite)
     document, summary = assemble(
@@ -277,7 +363,7 @@ def plan_from_survey(
             ),
         },
     )
-    document = shape_transfer(document, actual, shaping)
+    document = _finish(document, actual, shaping, scene)
     return document, _summary(
         document, summary, ik, info, segments,
         survey_joints_deg=np.degrees(q_survey).round(2).tolist(),

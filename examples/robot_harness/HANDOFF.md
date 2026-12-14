@@ -1,6 +1,37 @@
-# Agentic Harness 接管记录（更新至 2026-12-11）
+# Agentic Harness 接管记录（更新至 2026-12-14）
 
-## 仓库与提交
+## 2026-12-14 真机多零件闭环验证（ball + body 双件物理 L3 入槽）
+
+NERO 右臂 can1 依次抓取、越过 58 mm 盒壁、放置并按压球头和主体。现场用户确认两件均已平齐入槽（L3），全程无碰撞、无人手挪件。这是现场物理验收。平台只验证阶段到位，主动结束的运行在 `result.json` 中仍为 `unverified`，首次主体抬升超时为 `runtime_error`。
+
+**数据与坐标**　程序及图像在 `outputs/robot_harness/auto/20261214_live/`，逐段证据见 `outputs/robot_harness/runs/<run_id>/{events.jsonl,result.json}`。下表给出 SHA-256 前 12 位。位置、开度单位为 mm，XYZ 取右臂基座系，Z 默认指实测 TCP 高度。
+
+`initial_head.jpg` 经固定基准与独立盒角解耦配准，相机 RMS 0.472 px、转角 3.824°，58 mm 顶沿刚体拟合 RMS 1.762 mm，TrayOffset 为 (−5.79, −7.91, +0.72°)。主体 (−466.0, +29.9, +19.58°)，球心 (−357.8, −71.2)，球柄有向角 −31.55°。
+
+| 程序与摘要 | run_id | 实测与判断 |
+|---|---|---|
+| `ball_hover.json` · `91a5acbf00a9` | `76afd14dc6cd4ddfb71ec159fd78258f` | 首次真机 `task_id=ball`，7/7 段到位，逐段最大关节偏差 0.26°–0.54°。抓点上方 +60、槽位上方 +40 的腕图确认柄与缺口方向相符。 |
+| `ball_live_vertical.json` · `e217917f43b1` | `4d71c6591823400c8be6f6370055d5fa` | 现场按原保守 58 mm 配置 `safety_config_20261214.json` 完成 7/7 段认证。0° 竖抓，规划关节余量 21.35°、柄净距 13.41。夹持 43.58，示教标称 43.43。转运末端 Z=175.4，槽口上方 Z=94.1 松夹，球落在圆槽中心、柄进缺口（L2）。 |
+| `ball_press3.json` · `5366266f7089` | `46181928ece2406e9a00121f5f7a440e` | 前两次 28 开度卡泡棉口。第三次在 (−365.0, −356.0) 用 16 开度、26 外跨距骑压，Z=64.93，现场估计 tip_z≈51.7，最低角点 FK 复算 51.44。无阶段超时，现场确认 L3。 |
+| `body_live_gated.json` · `1d94ebaf921a` | `b650452a95314ba2b77e24870539d87b` | 已将入槽球头纳入 TrayScene。手柄夹持 40.44。现场记录抬升至 Z≈221.0，J4 受载下垂偏差 0.864° 超过 0.800° 门限，平台中止。 |
+| `body_carry_place.json` · `5d89baf1b205` | `d25dff2cf116449ca7c446fbb8380a3f` | 从实测悬停状态另开运行续运。规划高点 Z=230，跨越盒壁与球头，Z=95.8 腕图复核，受支撑下降至 Z=63.3，松夹开度 59.1，撤回 EP81 起点。 |
+| `body_press2.json` · `25bf1d78e5dc` | `263cf6c0b05f4f58876d579a69ece943` | 18 开度、45° 防滑按压左上凸起，X=−434，Y 从 −404 到 −398。下降 5.5 s，165 帧约 0.20 mm/帧（35/165≈0.212），另有 20 帧保持，平台整段计划 6.206 s。实测 Z=67.71，tip_z≈53.5。无阶段超时，现场确认 L3。 |
+
+**复核口径**
+
+- 腕图见 `ball_hover_live/{01_after_approach,05_after_place}/observation.images.right.jpg`。按阶段后首条观测 FK 对比指令，两个悬停点的 XY 误差分别为 (0.703, −0.326) 和 (0.900, 0.307)。现场所述约 0.9 mm 为水平单轴量级，平面模长约 0.78、0.95 mm，不能作为三维误差上限。
+- 58 mm 深孔在斜视 head 图中有两平面视差，现场估计 (+26.7, +5.6)，实际孔径约 38.9。顶沿投影槽心 (−352.5, −347.2) 与现场确定的圆柱中心 (−365.0, −356.0) 相差 (−12.5, −8.8)。两者口径不同，不能直接把视差向量加到投放点。
+- 收尾据现场记录，can1 已 park 收臂失能。已离线核对 `outputs/robot_harness/code_policy/body.json` 与 `body.ep81.json` 逐字节一致（`66011b1632ba`），临时 `ball.json` 已移除。服务启动时缓存起点，恢复文件后仍须单独确认该起点。
+- 会后修复 `part_spec.py` 枪筒横向符号。手柄自由端沿工具 +Y，枪嘴沿枪体 −Y、工具 +Z。EP81 放置时长端投影向左下。见 `tests/test_body_envelope.py`。包络变化后须重新认证，旧程序摘要仅供追溯。
+- 本轮离线全量回归覆盖 `examples/robot_harness/` 与 `examples/inference_platform/`，504 通过、0 失败、2 跳过，耗时 134.06 s。当前环境导入的 `mujoco` 不是 MuJoCo 仿真包，跳过 `test_calibrate_head_camera.py` 和 `test_pick_place_sim.py`。
+
+### 下一轮 P0
+
+1. `live_registration.py`、`part_spec.py` 分别投影顶沿和孔底，用孔壁几何恢复圆柱中心，消除手工视差修正。
+2. `skills/ball.py`、`seating.py` 固化 0° 竖抓、槽口投放、16 mm 窄跨距按压，分开记录 L2 落位和 L3 实证。
+3. `residual_model.py`、`seating.py` 用约 300 g 主体抬升数据标定 J4 约 0.5°–0.9° 受载下垂前馈与预加载，保留 0.8° 到位门限。参数化 5.5 s 下降与停稳保持时长。
+
+## 历史记录 · 仓库与提交（12-09）
 
 - 接管分支 `claude/agentic-harness`，提交 `27e9a3ed`：Codex 未提交的 harness 与 inference_platform 工作快照（44 个文件），未推送。`codex/pi05-recap-rl` 仍在 `ec3d422b`。
 - 提交 `22150c99`：按新枪位姿适配 Code Policy、头部 RGB-D 定位。提交 `296b689b`（2026-12-09）：12-08 真机取放的临时代码移入仓库并补测试（33 个文件）。其后的提交记录 MuJoCo 测试的结果，见 `git log --oneline`。均未推送。
@@ -211,7 +242,7 @@ AGY 交叉复审后，`PickPlace.run()` 先核对打开运行的归属，再写�
 
 本轮全量离线回归（`PYTHONPATH=examples/inference_platform .venv/bin/python -m pytest examples/inference_platform/tests -rs`）432 项通过、0 项失败、2 项跳过，耗时 122.25 秒。跳过的仍是依赖 MuJoCo 的相机标定和抓放仿真。
 
-## 下一次上机与路线
+## 12-11 原定对照与路线（历史计划）
 
 现场授权并确认 can1 从 EP81 起点就绪后，按 Trial 1 的物体摆位、夹持方式和名义槽位执行 **Trial 2（`preload_return`）**。取同一份已核验安全配置和独立工作目录，沿用名义 `body.ep81.json`，本次对照只改变转运前馈。以下用 Trial 1 归档的基座系枪位姿，现场核对摆位后再执行。先执行 `pick`，确认抓取，再执行 `carry`。若在放置后等待松夹，现场核对物体支撑和姿态，再用绑定当前 run、程序摘要及观测 ID 的证据执行 `let-go`。
 

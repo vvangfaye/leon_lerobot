@@ -11,19 +11,19 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pyarrow.parquet as pq
-from adapt_code_policy import flange_pose, solve_near, tool_to_flange, warp_pose
+from adapt_code_policy import TOOL_CENTER, flange_pose, solve_near, tool_to_flange
 from inference_platform.code_policy import (
     JOINT_LIMITS,
     PHASES,
     CodeProgram,
     checked_limits,
-    retime,
     validate_path,
 )
 from part_spec import PART_SPECS, PartEstimate, SeatingLevel
 from plan_pick_place import cartesian, closing, joint_path
 from prepare_demos import DATASETS, ROOT, episode_metadata
-from residual_model import tool
+from residual_model import PALM_END, TIP_EXTENSION, tool
+from seating import lowest_tip
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 from stage_program import check
@@ -99,7 +99,60 @@ def _raised_pose(q: np.ndarray, z: float, bounds: np.ndarray) -> np.ndarray:
     return solve_near(seed, target, r, bounds)[0]
 
 
-def _compile(scene: TrayScene, states: np.ndarray, estimate: PartEstimate, limits: np.ndarray) -> CodeProgram:
+def _stem_gap(rotation: np.ndarray, yaw_deg: float, pad: float) -> float:
+    """Distance from the projecting stem to both swept pad prisms, in the TCP frame.
+
+    Stem begins outside the ball. Bound the full closing stroke by its union in Z.
+    The radii are the same conservative estimates as the payload envelope.
+    """
+    yaw = math.radians(yaw_deg)
+    axis = rotation.T @ [math.cos(yaw), math.sin(yaw), 0]
+    grip = BALL.grasp
+    lo = np.array([PALM_END[0] - TOOL_CENTER[0], -pad, grip.bite_command_m / 2 - pad])
+    hi = np.array([TIP_EXTENSION, pad, grip.open_width_m / 2 + pad])
+    axis[2] = abs(axis[2])
+    # Enclose the segment from the first stem sphere through the end cap.
+    offsets = np.asarray(grip.payload_envelope.spheres[1:])
+    ends = np.outer(np.linalg.norm(offsets[[0, -1], :3], axis=1), axis)
+    gap = np.maximum(ends.min(0) - hi, lo - ends.max(0))
+    return float(np.linalg.norm(np.maximum(gap, 0)) - offsets[:, 3].max())
+
+
+def _ball_grasp(q: np.ndarray, target: np.ndarray, reference: np.ndarray, yaw: float,
+                bounds: np.ndarray, scene: TrayScene) -> tuple[np.ndarray, float]:
+    """Keep reachable EP8 demonstrations unchanged. On fallback close normal to the stem."""
+    down = np.array([0., 0., -1.])
+    tilt = np.cross(reference[:, 0], down)
+    angle = math.acos(np.clip(-reference[2, 0], -1., 1.))
+    tilt *= angle / max(np.linalg.norm(tilt), 1e-12)
+    stem = np.r_[np.cos(np.radians(yaw)), np.sin(np.radians(yaw)), 0.]
+    fixture = scene.to_geometry(loaded=False)
+    reason = "no feasible orientation"
+    for scale in (1., .75, .5, .25, 0.):
+        r = reference
+        if scale < 1:
+            x = Rotation.from_rotvec((1 - scale) * tilt).as_matrix() @ reference[:, 0]
+            z = np.cross(x, stem)
+            z /= np.linalg.norm(z)
+            r = np.column_stack([x, np.cross(z, x), z])
+        try:
+            pick = solve_near(q, *tool_to_flange(target, r), bounds)[0]
+        except ValueError as exc:
+            reason = str(exc)
+            continue
+        actual = flange_pose(pick)[1]
+        if lowest_tip(pick, BALL.grasp.open_width_m, fixture) < scene.table_z + .003:
+            reason = "less than 3 mm table clearance"
+            continue
+        if _stem_gap(actual, yaw, scene.pad_half_width) <= scene.clearance_m:
+            reason = "stem intersects closing pads"
+            continue
+        return pick, scale
+    raise ValueError(f"no safe ball grasp: {reason}")
+
+
+def _compile(scene: TrayScene, states: np.ndarray, estimate: PartEstimate, limits: np.ndarray,
+             start_state: np.ndarray | None = None) -> CodeProgram:
     if estimate.part_id != BALL.part_id or estimate.ambiguous or estimate.yaw_deg is None:
         raise ValueError("ball stem ambiguous: visual disambiguation required")
     # P1 slot order is body, ball. The seated body must have a surveyed occupancy AABB.
@@ -112,7 +165,6 @@ def _compile(scene: TrayScene, states: np.ndarray, estimate: PartEstimate, limit
     grip = BALL.grasp
     if scene.held_part != grip.payload_envelope:
         raise ValueError("missing or mismatched ball payload")
-    offset = scene.registration.offset
     bounds = checked_limits(np.asarray(limits)) + np.radians([2.0, -2.0])
     if np.any(bounds[:, 0] >= bounds[:, 1]):
         raise ValueError("empty soft limits")
@@ -121,25 +173,24 @@ def _compile(scene: TrayScene, states: np.ndarray, estimate: PartEstimate, limit
     if abs(estimate.z_m - demo[2]) > 0.005 or abs(scene.table_z + 0.003) > 0.005:
         raise ValueError("ball height outside EP8 tabletop range")
     # Directed stem reference from EP8 f0 (1005,121) -> (950,156) projected on the table.
-    delta = np.asarray(estimate.center_base_xy) - demo[:2]
-    turn = math.radians((estimate.yaw_deg - REFERENCE_YAW_DEG + 180) % 360 - 180)
-    p, r = warp_pose(*flange_pose(q), demo[:2], delta, turn, 1.0)
-    p[2] += estimate.z_m - demo[2]
-    pick = solve_near(q, p, r, bounds)[0]
+    yaw = estimate.yaw_deg
+    turn = Rotation.from_euler("z", yaw - REFERENCE_YAW_DEG, degrees=True).as_matrix()
+    reference = turn @ flange_pose(q)[1]
+    target = np.r_[estimate.center_base_xy, estimate.z_m]
+    pick, scale = _ball_grasp(q, target, reference, yaw, bounds, scene)
     p, r = flange_pose(pick)
-    angle = Rotation.from_euler("z", offset.dyaw_deg, degrees=True).as_matrix()
-    xy = (
-        np.asarray(offset.pivot_xy_m)
-        + [offset.dx_m, offset.dy_m]
-        + angle[:2, :2] @ BALL.slot.tray_offset_xy_m
-    )
-    slot = np.r_[xy, BALL.slot.slot_z_m]
-    release_r = angle @ flange_pose(states[PLACE, :7])[1]
+    # C maps the original payload into the new grasp frame. Apply C^-1 to the
+    # placement tool rotation so the object (including its stem) lands unchanged.
+    correction = r.T @ reference
+    slot = scene.slot_target(BALL.slot)
+    release_r = scene.tray_rotation @ flange_pose(states[PLACE, :7])[1] @ correction.T
     place_p, _ = tool_to_flange(slot, release_r)
     place_seed = solve_near(states[PLACE, :7], place_p, release_r, bounds)[0]
 
     opened, bite = grip.open_width_m, grip.bite_command_m
-    start = states[0]
+    start = states[0] if start_state is None else np.asarray(start_state, dtype=float)
+    if start.shape != (8,) or not np.isfinite(start).all():
+        raise ValueError("invalid eight-axis initial state")
     lift = cartesian(pick, p, r, p + [0.0, 0.0, 0.175 - tool(pick)[2]], r, bounds, step=0.003, jaw=bite)
     above = lift[-1, :7]
     via = _raised_pose(states[VIA, :7], 0.19, bounds)
@@ -168,6 +219,9 @@ def _compile(scene: TrayScene, states: np.ndarray, estimate: PartEstimate, limit
         "start": start.tolist(),
         "source": {
             "episode": BALL.episode,
+            "tilt_scale": scale,
+            "stem_yaw_deg": yaw,
+            "payload_rotation": correction.tolist(),
             "reference_states_sha256": hashlib.sha256(states.astype("<f8").tobytes()).hexdigest(),
             "estimate_source": estimate.source,
             "observation_id": estimate.observation_id,
@@ -180,17 +234,7 @@ def _compile(scene: TrayScene, states: np.ndarray, estimate: PartEstimate, limit
         ],
     }
     program = check(document, limits)
-    anchor = program.start
-    for segment in program.segments:
-        measured = anchor.copy()
-        if segment.phase in ("lift", "transfer", "place", "release"):
-            measured[7] = grip.observed_width_range_m[1]
-        retime(segment, anchor, measured, limits, lambda: None)
-        margins = scene.validate_stage(program, segment.phase, measured, limits)
-        # The transfer also includes the lift endpoint, which isn't solved by _raised_pose.
-        if segment.phase == "transfer" and margins["joint_rad"] < math.radians(3):
-            raise ValueError("ball transfer joint margin below 3 degrees")
-        anchor = segment.points[-1]
+    scene.validate_program(program, limits)
     return program
 
 
@@ -214,10 +258,11 @@ def compile_ball_ep8(
 
 
 def plan_ball_pick_place(
-    estimate: PartEstimate, scene: TrayScene, *, dataset: Path = DATASET, limits: np.ndarray = JOINT_LIMITS
+    estimate: PartEstimate, scene: TrayScene, *, dataset: Path = DATASET, limits: np.ndarray = JOINT_LIMITS,
+    start_state: np.ndarray | None = None,
 ) -> CodeProgram:
     """Use a visually resolved base-frame ball centre and directed stem angle."""
-    return _compile(scene, validate_ball_episode(dataset, BALL.episode, limits=limits), estimate, limits)
+    return _compile(scene, validate_ball_episode(dataset, BALL.episode, limits=limits), estimate, limits, start_state)
 
 
 @dataclass(frozen=True)

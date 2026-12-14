@@ -7,6 +7,47 @@ from types import MappingProxyType
 import numpy as np
 from residual_model import PayloadEnvelope, vector
 
+# EP81 58 mm top face, not the centroid of the mixed top/bottom legacy annotations.
+TOP_RIM_XY_M = (-0.368432, -0.334835)
+
+
+def body_envelope(gun_to_tool: np.ndarray, centre_height_m: float, *,
+                  free_end_xy_m: tuple[float, float] = (.075, 0.)) -> PayloadEnvelope:
+    """Mini unit, 2026-12-14 initial_head.jpg. X toward handle, -Y toward nozzle.
+
+    At 22 mm centre height, the end (562,147) and nozzle (480,72)
+    project 142 mm apart along the handle. Cross sections of the handle
+    give ~21-22 mm radius. Use conservative overlapping spheres, including
+    both end faces. These are silhouette estimates, not contact evidence.
+    """
+    rows = []
+    for x0, x1, radius in ((-64, -24, 24), (-24, 35, 23), (35, 75, 23)):
+        for x in np.linspace(x0, x1, 9):
+            rows.append((x, 0, 0, np.hypot(radius, (x1 - x0) / 16)))
+    # Measured transverse values are tool Z, not gun Y. The long nozzle
+    # extends along -Y in the gun frame, hence +Z in the vertical grasp.
+    for t in np.linspace(0., 1., 17):
+        rows.append((-64 - 2 * t, 23 - 82 * t, 0, np.hypot(25, 83 / 32)))
+    spheres = np.array(rows) / 1000
+    # scene.py origin is already the 75 mm grasp. Only the recorded, tilted
+    # grasp differs from the vertical planner's deliberately chosen 75 mm grasp.
+    spheres[:, :2] += np.subtract(free_end_xy_m, (.075, 0.))
+    spheres[:, 2] += centre_height_m
+    spheres[:, :3] = spheres[:, :3] @ gun_to_tool.T
+    return PayloadEnvelope(tuple(map(tuple, spheres)))
+
+
+# EP81 grasp FK R_link7.T @ Rz(-31.5406 deg). The actual demonstration is tilted.
+_EP81_GUN_TO_TOOL = np.array([
+    [-0.29734417, -0.27382118, -0.91466300],
+    [0.92098119, 0.17034545, -0.35039417],
+    [0.25175402, -0.94657508, 0.20153293],
+])
+# In the planner's vertical grasp, tool X points down and Y toward the free end.
+# Axis at table + 26 mm per the measured scene, TCP at table + 20 mm.
+VERTICAL_BODY = body_envelope(np.array([[0, 0, -1], [1, 0, 0], [0, -1, 0]]), 0.006)
+
+
 
 @dataclass(frozen=True)
 class GraspSpec:
@@ -96,8 +137,8 @@ class PartSpec:
 # EP8 f120:156 median pre-open 57.56 mm, f202:258 median held 43.43 mm, f184 bite 40.2 mm.
 # EP8 projected stem direction (-52.4 deg) in the f184 link7 frame is (-.354,.888,.293).
 # Cover the short stem as well as the uncompressed ball. Width/drift gates need bench validation.
-# Slot XY uses the EP81 rim centroid (-.36004,-.33350) and the round recess near (555,190)
-# projected at rim height. This avoids treating the EP8 camera and tray as EP81.
+# All five local offsets rebased by (+8.392,+1.335) mm. Preserve the reference
+# base-frame coordinates, even when replaying a registration about an older pivot.
 PART_SPECS = MappingProxyType(
     {
         "body": PartSpec(
@@ -109,16 +150,10 @@ PART_SPECS = MappingProxyType(
                 0.0315,
                 (0.036, 0.046),
                 0.004,
-                PayloadEnvelope(
-                    (
-                        (0.0, 0.055, 0.0, 0.052),
-                        (0.0, 0.0, 0.0, 0.052),
-                        (0.0, -0.060, 0.0, 0.060),
-                        (0.0, -0.110, 0.0, 0.092),
-                    )
-                ),
+                # Rz(-yaw) @ (calibrated free end - EP81 grasp FK TCP).
+                body_envelope(_EP81_GUN_TO_TOOL, .00294892, free_end_xy_m=(.09153312, -.00630398)),
             ),
-            SlotSpec("body", (-0.05341, -0.01656), 0.06133, True),
+            SlotSpec("body", (-0.045018, -0.015225), 0.06133, True),
         ),
         "ball": PartSpec(
             "ball",
@@ -138,7 +173,7 @@ PART_SPECS = MappingProxyType(
                     )
                 ),
             ),
-            SlotSpec("ball", (0.01325, -0.00604), 0.06561, True),
+            SlotSpec("ball", (0.021642, -0.004705), 0.06561, True),
         ),
     }
 )
@@ -168,7 +203,7 @@ KIT_PART_SPECS = MappingProxyType(
                     ((0.0, -0.011, 0.0, 0.011), (0.0, 0.0, 0.0, 0.011), (0.0, 0.022, 0.0, 0.022))
                 ),
             ),
-            SlotSpec("flat", (0.061, 0.029), 0.0625, True),
+            SlotSpec("flat", (0.069392, 0.030335), 0.0625, True),
         ),
         "fork": PartSpec(
             "fork",
@@ -188,7 +223,7 @@ KIT_PART_SPECS = MappingProxyType(
                     )
                 ),
             ),
-            SlotSpec("fork", (0.060, -0.030), 0.070, True),
+            SlotSpec("fork", (0.068392, -0.028665), 0.070, True),
         ),
         "bullet": PartSpec(
             "bullet",
@@ -201,7 +236,7 @@ KIT_PART_SPECS = MappingProxyType(
                 0.0009,
                 PayloadEnvelope(tuple((0.0, y, 0.0, 0.012) for y in (-0.020, -0.010, 0.0, 0.010, 0.020))),
             ),
-            SlotSpec("bullet", (0.02153, 0.06670), 0.083, True),
+            SlotSpec("bullet", (0.029922, 0.068035), 0.083, True),
         ),
     }
 )

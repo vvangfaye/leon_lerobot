@@ -230,7 +230,7 @@ class Geometry:
             raise ValueError("invalid high transit floor")
 
     def clearance(self, q: np.ndarray, jaw: float, *, joint_radius: np.ndarray | None = None,
-                  jaw_radius: float = 0.) -> float:
+                  jaw_radius: float = 0., support_margin: float | None = None) -> float:
         params = [self.table_z, self.link_radius, self.pad_half_width, self.clearance_m]
         if not np.isfinite(params).all() or min(params[1:]) < 0 or self.pad_half_width > .025:
             raise ValueError("invalid fixture geometry")
@@ -273,7 +273,11 @@ class Geometry:
             # Cover both faces of each swept finger prism, including the distal tips.
             if low[fingers, 2].min() < self.transit_floor_m or np.any(low[24:, 2] < self.transit_floor_m):
                 raise ValueError("insufficient swept high transit height")
+        # A supported lift can supply a tighter one-sided table proof for pads/load.
+        # Moving links and every fixture retain the original swept bound.
         gap = lo[:, 2].min() - self.table_z
+        if support_margin is not None:
+            gap = min(lo[:7, 2].min() - self.table_z, support_margin + self.clearance_m)
         for box_low, box_high in self.boxes:
             box_low, box_high = vector(box_low, 3), vector(box_high, 3)
             if np.any(box_high <= box_low):
@@ -299,7 +303,8 @@ class Budget:
 def validate_candidate(nominal: np.ndarray, commanded: np.ndarray, limits: np.ndarray,
                        geometry: Geometry, budget: Budget, error_box: np.ndarray | None = None,
                        *, min_margins: dict[str, float] | None = None,
-                       transit_edges: np.ndarray | None = None) -> None:
+                       transit_edges: np.ndarray | None = None,
+                       support_margins: np.ndarray | None = None) -> None:
     """Reject the whole path if any swept collision envelope lacks clearance."""
     limits = checked_limits(np.asarray(limits, dtype=float))
     anchor, measured = vector(budget.anchor, 8), vector(budget.measured_start, 8)
@@ -331,6 +336,11 @@ def validate_candidate(nominal: np.ndarray, commanded: np.ndarray, limits: np.nd
     box = np.zeros(7) if error_box is None else vector(error_box, 7)
     if np.any(box < 0):
         raise ValueError("negative uncertainty")
+    if support_margins is not None and (
+        budget.phase != "lift" or error_box is not None or support_margins.shape != (len(commanded),)
+        or not np.isfinite(support_margins).all()
+    ):
+        raise ValueError("invalid supported lift")
     previous = measured[:7]
     previous_jaw = measured[7]
     minimum = math.inf
@@ -363,7 +373,8 @@ def validate_candidate(nominal: np.ndarray, commanded: np.ndarray, limits: np.nd
                 # A loaded gripper can stay wider than its bite command for the entire move.
                 spread = max(spread, abs(measured[7] - jaw))
             gap = fixture.clearance(previous + f * (q - previous), jaw,
-                                    joint_radius=joint_radius, jaw_radius=spread)
+                                    joint_radius=joint_radius, jaw_radius=spread,
+                                    support_margin=None if support_margins is None else support_margins[index])
             if not math.isfinite(gap) or gap <= 0.:
                 raise ValueError("insufficient swept link/fingertip clearance")
             minimum = min(minimum, gap)

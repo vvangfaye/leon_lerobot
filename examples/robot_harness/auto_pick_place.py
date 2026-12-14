@@ -47,6 +47,7 @@ from drive_harness import BASE, FACTS, Client, StageError, install, next_phase, 
 from gun_pose import gun_frame, load_gun_poses, measure as measure_gun  # noqa: E402
 from head_camera import HeadCamera, load as load_camera  # noqa: E402
 from live_registration import load_homography, live_to_ep81, register_tray  # noqa: E402
+from part_spec import PART_SPECS
 from tray_scene import PayloadEnvelope, TrayScene, check_payload_high_transit  # noqa: E402
 from plan_pick_place import (  # noqa: E402
     SURVEY,
@@ -556,7 +557,7 @@ class PickPlace:
                     )
                     step = self.evidence(event)
                     if "end_high_floor_m" in dict(cert.min_margins):
-                        geometry = self.scene.to_geometry(loaded=phase in ("lift", "transfer", "place"))
+                        geometry = self.scene.program_geometry(doc, loaded=phase in ("lift", "transfer", "place"))
                         end = doc.segments[PHASES.index(phase)].points[-1:]
                         if not check_payload_high_transit(end, geometry, measured=np.array([step["measured"]])).accepted:
                             self.owner["high_transit_violation"] = step
@@ -688,7 +689,7 @@ class PickPlace:
             measured = self.client.arm_state()
             if np.max(np.abs(measured[:7] - self.reference.start[:7])) > math.radians(1.0):
                 raise RuntimeError("the arm is not at the task start; run `drive_harness.py home` first")
-            planned, _ = plan(self.reference, gun_demo, gun, start=self.reference.start[:7], limits=self.limits)
+            planned, _ = plan(self.reference, gun_demo, gun, start=self.reference.start[:7], limits=self.limits, scene=self.scene)
             step = self.run(survey_program(planned), ("approach",), "survey")
             target = gun
 
@@ -714,7 +715,7 @@ class PickPlace:
         target = tuple(shift_gun(gun, step["measured"], 0.0))
         document, _ = plan_from_survey(
             self.reference, gun_demo, target, current=step["measured"][:7], jaw_now=step["measured"][7],
-            open_jaw=OPEN_JAW, limits=self.limits, shaping=self.shaping,
+            open_jaw=OPEN_JAW, limits=self.limits, shaping=self.shaping, scene=self.scene,
         )
         step = self.run(document, ("approach",), "descent")
         for move in range(MAX_SIDEWAYS_MOVES + 1):
@@ -730,7 +731,7 @@ class PickPlace:
             shaping = replace(self.shaping,visual_lead_m=max(self.shaping.visual_lead_m,lead/1000)) if self.shaping else None
             document, _ = plan_from_survey(
                 self.reference, gun_demo, target, current=step["measured"][:7], jaw_now=step["measured"][7],
-                open_jaw=step["measured"][7], survey=0.0, limits=self.limits, shaping=shaping,
+                open_jaw=step["measured"][7], survey=0.0, limits=self.limits, shaping=shaping, scene=self.scene,
             )
             step = self.run(document, ("approach",), f"grasp_sideways_{move + 1}")
             fell_short = sideways_error(step["measured"], document["segments"][0]["points"][-1])
@@ -1189,6 +1190,10 @@ def main() -> None:
         if args.tray_landmarks:
             registration = register_tray(load_camera(), **json.loads(args.tray_landmarks.read_text()))
             payload = PayloadEnvelope(geometry.payload_spheres) if geometry.payload_spheres else None
+            if geometry.payload_spheres == (
+                (0., .055, 0., .052), (0., 0., 0., .052), (0., -.060, 0., .060), (0., -.110, 0., .092)
+            ):
+                payload = PART_SPECS["body"].grasp.payload_envelope
             scene = TrayScene(
                 registration, geometry.table_z, geometry.boxes, partitions=cfg.get("partitions", ()),
                 slots=tuple((slot["status"], slot.get("box")) for slot in cfg.get("slots", ())),
